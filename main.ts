@@ -2,6 +2,7 @@ import { App, TFile, Plugin, Notice, PluginSettingTab, Setting, FuzzySuggestModa
 import { BacklinkMetadataSettings, DEFAULT_SETTINGS, Rule } from './src/types';
 import { DateExtractor } from './src/utils/date-extractor';
 import { RuleEngine } from './src/engine/rule-engine';
+import { resetWatchOwnership, tracksWatchDates } from './src/processor/watch-dates';
 import { BacklinkProcessor } from './src/processor/backlink-processor';
 
 export default class BacklinkMetadataPlugin extends Plugin {
@@ -11,7 +12,7 @@ export default class BacklinkMetadataPlugin extends Plugin {
     private processor: BacklinkProcessor;
     private fileContentCache: Map<string, { signature: string; links: string[] }> = new Map();
     private stopped = false;
-    private pendingCleanup = new Set<{ readonly source: TFile; readonly sourcePath: string; readonly eventPath: string; readonly targetPaths: readonly string[]; running?: Promise<void> }>();
+    private pendingCleanup = new Set<{ readonly source: TFile; readonly sourcePath: string; readonly eventPath: string; readonly targetPaths: readonly string[]; readonly watchOnly: boolean; notified?: boolean; running?: Promise<void> }>();
 
     async onload() {
         await this.loadSettings();
@@ -54,15 +55,18 @@ export default class BacklinkMetadataPlugin extends Plugin {
     }
 
     private seedSourceCache(): void {
+        const { rules, options } = this.settings;
+        const watch = rules.some(rule => rule.enabled && tracksWatchDates(rule, rules, options));
         for (const file of this.app.vault.getMarkdownFiles()) {
+            if (watch) this.processor.seedWatchTarget(file);
             if (!this.fileContentCache.has(file.path) && this.shouldProcessFile(file)) this.cacheSource(file);
         }
     }
 
     private registerEventHandlers() {
         this.registerEvent(
-            this.app.metadataCache.on('changed', (file: TFile) => {
-                void this.handleFileModify(file).catch(error => console.error('Error updating backlink metadata:', error));
+            this.app.metadataCache.on('changed', (file: TFile, data: string) => {
+                void this.handleFileModify(file, data).catch(error => console.error('Error updating backlink metadata:', error));
             })
         );
 
@@ -89,6 +93,8 @@ export default class BacklinkMetadataPlugin extends Plugin {
             links,
             signature: JSON.stringify([
                 [...links].sort(),
+                sourceRules.some(rule => tracksWatchDates(rule, this.settings.rules, this.settings.options))
+                    ? this.app.metadataCache.getFileCache(file)?.frontmatter?.date : null,
                 sourceRules.some(rule => rule.valueType === 'date' || rule.valueType === 'date_and_title') ? this.dateExtractor.extractDate(file, generatedFields) : null,
                 sourceRules.some(rule => rule.valueType === 'date_and_title') ? this.dateExtractor.extractTitle(file, generatedFields) : null,
             ]),
@@ -99,9 +105,11 @@ export default class BacklinkMetadataPlugin extends Plugin {
         return snapshot;
     }
 
-    private queueCleanup(file: TFile, targetPaths: string[], sourcePath = file.path): void {
+    private queueCleanup(file: TFile, targetPaths: string[], sourcePath = file.path, watchOnly = false): void {
         if (this.stopped || !this.settings.options.updateOnDelete || !targetPaths.length) return;
-        this.pendingCleanup.add({ source: { ...file, path: sourcePath } as TFile, sourcePath, eventPath: file.path, targetPaths: [...targetPaths] });
+        for (const target of targetPaths) {
+            this.pendingCleanup.add({ watchOnly, source: file, sourcePath, eventPath: file.path, targetPaths: [target] });
+        }
     }
 
     private async retryCleanup(path?: string): Promise<void> {
@@ -111,13 +119,23 @@ export default class BacklinkMetadataPlugin extends Plugin {
             if (path && operation.sourcePath !== path && operation.eventPath !== path && !operation.targetPaths.includes(path)) continue;
             if (!operation.running) {
                 operation.running = this.processor.cleanupRemovedLinks(operation.source,
-                    [...operation.targetPaths], this.settings.rules, this.settings.options, operation.sourcePath)
-                    .then(completed => { if (completed) this.pendingCleanup.delete(operation); })
+                    [...operation.targetPaths], this.settings.rules, this.settings.options, operation.sourcePath, operation.watchOnly)
+                    .then(completed => {
+                        if (completed) this.pendingCleanup.delete(operation);
+                        else if (!this.stopped && !operation.notified && this.settings.options.reconcileWatchDates) {
+                            operation.notified = true;
+                            new Notice('Cleanup deferred for ' + operation.targetPaths[0] + '. Check unresolved links and source dates, then retry pending backlink cleanup.');
+                        }
+                    })
                     .catch(error => {
                         if (!this.stopped) new Notice(`Backlink cleanup failed for ${operation.sourcePath}. Run Retry pending backlink cleanup: ${error instanceof Error ? error.message : String(error)}`);
                     }).finally(() => { operation.running = undefined; });
             }
             await operation.running;
+        }
+        if (!path && !this.stopped) {
+            await this.processor.retryWatchDates(this.settings.rules, this.settings.options);
+            if (!this.stopped) new Notice(`Pending backlink operations: ${this.pendingCleanup.size + this.processor.deferredCount}`);
         }
     }
 
@@ -130,18 +148,28 @@ export default class BacklinkMetadataPlugin extends Plugin {
         });
     }
 
-    private async handleFileModify(file: TFile) {
+    private async handleFileModify(file: TFile, data?: string) {
         if (this.stopped) return;
+        if (this.settings.options.reconcileWatchDates) await this.processor.observeWatchTarget(file, data);
         if (!this.shouldProcessFile(file)) { await this.retryCleanup(file.path); return; }
         const path = file.path;
         const previous = this.fileContentCache.get(path);
         const current = this.cacheSource(file);
         const currentLinks = new Set(current.links);
         this.queueCleanup(file, previous?.links.filter(link => !currentLinks.has(link)) || [], path);
+        this.queueWatchCleanup(file, path, new Set([...(previous?.links ?? []), ...currentLinks]));
         await this.retryCleanup(path);
         if (!this.stopped && file.path === path && this.fileContentCache.get(path) === current && previous?.signature !== current.signature) {
             this.scheduleSource(file, current);
         }
+    }
+
+    private queueWatchCleanup(file: TFile, path: string, known: Set<string>): void {
+        for (const operation of this.pendingCleanup) {
+            if (operation.sourcePath === path) operation.targetPaths.forEach(target => known.add(target));
+        }
+        const extra = this.processor.watchTargets(path).filter(target => !known.has(target));
+        if (extra.length) this.queueCleanup(file, extra, path, true);
     }
 
     private async handleFileRename(file: TFile, oldPath: string) {
@@ -149,7 +177,9 @@ export default class BacklinkMetadataPlugin extends Plugin {
         const path = file.path;
         const cached = this.fileContentCache.get(oldPath);
         this.fileContentCache.delete(oldPath);
-        this.queueCleanup(file, cached?.links || [], oldPath);
+        this.processor.forgetWatchTarget(oldPath, file);
+        this.queueCleanup(file, cached?.links ?? [], oldPath);
+        this.queueWatchCleanup(file, oldPath, new Set(cached?.links));
         await this.retryCleanup(oldPath);
         if (!this.stopped && file.path === path && this.shouldProcessFile(file)) {
             this.scheduleSource(file, this.cacheSource(file));
@@ -160,7 +190,9 @@ export default class BacklinkMetadataPlugin extends Plugin {
         if (this.stopped) return;
         const cached = this.fileContentCache.get(file.path);
         this.fileContentCache.delete(file.path);
-        this.queueCleanup(file, cached?.links || []);
+        this.processor.forgetWatchTarget(file.path);
+        this.queueCleanup(file, cached?.links ?? []);
+        this.queueWatchCleanup(file, file.path, new Set(cached?.links));
         await this.retryCleanup(file.path);
     }
 
@@ -197,7 +229,7 @@ export default class BacklinkMetadataPlugin extends Plugin {
                     this.seedSourceCache();
                     try {
                         await this.processor.processFile(activeFile, this.settings.rules, this.settings.options);
-                        new Notice('Current file processed successfully');
+                        new Notice(`Current file processed. Deferred watch targets: ${this.processor.deferredCount}`);
                     } catch (error) {
                         new Notice(`Error processing current file: ${error instanceof Error ? error.message : String(error)}`);
                     }
@@ -240,7 +272,7 @@ export default class BacklinkMetadataPlugin extends Plugin {
             );
 
             notice.hide();
-            new Notice(this.stopped ? `Processing stopped after ${processed} files` : `Successfully processed ${processed} files`);
+            new Notice(this.stopped ? `Processing stopped after ${processed} files` : `Processed ${processed} files. Deferred watch targets: ${this.processor.deferredCount}`);
         } catch (error) {
             notice.hide();
             new Notice(`Error processing files: ${error instanceof Error ? error.message : String(error)}`);
@@ -295,11 +327,12 @@ export default class BacklinkMetadataPlugin extends Plugin {
             let attemptedCount = 0;
             const BATCH_SIZE = 20;
 
+            const refreshed = new Set<TFile>();
             for (const sourceFile of uniqueSourceFiles) {
                 if (this.stopped) break;
                 attemptedCount++;
                 try {
-                    await this.processor.processFile(sourceFile, this.settings.rules, this.settings.options);
+                    await this.processor.processFile(sourceFile, this.settings.rules, this.settings.options, refreshed);
                     processedCount++;
                 } catch (error) {
                     failedCount++;
@@ -314,7 +347,7 @@ export default class BacklinkMetadataPlugin extends Plugin {
             }
 
             notice.hide();
-            new Notice(`Bulk update ${this.stopped ? 'stopped' : 'complete'}: processed ${processedCount} source files, ${failedCount} failed`);
+            new Notice(`Bulk update ${this.stopped ? 'stopped' : 'complete'}: processed ${processedCount} source files, ${failedCount} failed. Deferred watch targets: ${this.processor.deferredCount}`);
 
         } catch (error) {
             notice.hide();
@@ -348,6 +381,7 @@ export default class BacklinkMetadataPlugin extends Plugin {
 
 class BacklinkMetadataSettingTab extends PluginSettingTab {
     plugin: BacklinkMetadataPlugin;
+    private watchStatus?: HTMLElement;
     private settingsSaveTimer: ReturnType<typeof setTimeout> | null = null;
     private ruleDrafts = new Map<string, Rule>();
     private savingRules = new Set<string>();
@@ -377,7 +411,19 @@ class BacklinkMetadataSettingTab extends PluginSettingTab {
         void this.saveOptions();
     }
 
+    private updateWatchStatus(): void {
+        if (!this.watchStatus) return;
+        const { rules, options } = this.plugin.settings;
+        const active = typeof this.app.loadLocalStorage === 'function' && typeof this.app.saveLocalStorage === 'function'
+            && rules.some(rule => tracksWatchDates(rule, rules, options));
+        const status = !options.reconcileWatchDates ? 'Watch date reconciliation is off.'
+            : active ? 'Watch date reconciliation is active for eligible notes.'
+                : 'Watch date reconciliation is inactive. Check the requirements above.';
+        if (this.watchStatus.textContent !== status) this.watchStatus.textContent = status;
+    }
+
     private async saveOptions(): Promise<void> {
+        this.updateWatchStatus();
         this.plugin.setDateFormat(this.plugin.settings.options.dateFormat);
         try {
             await this.plugin.saveSettings();
@@ -433,7 +479,7 @@ class BacklinkMetadataSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName('Update on delete')
-            .setDesc('Remove generated source links when links or source notes are deleted; dates and history are preserved')
+            .setDesc('Remove generated source links when links or source notes are deleted; plain dates and history are preserved by default')
             .addToggle(toggle => toggle
                 .setValue(this.plugin.settings.options.updateOnDelete)
                 .onChange(async (value) => {
@@ -443,6 +489,41 @@ class BacklinkMetadataSettingTab extends PluginSettingTab {
             );
 
         new Setting(containerEl)
+            .setName('Reconcile watch dates')
+            .setDesc('Store source paths on this device to correct new viewing dates. Requires Obsidian 1.8.7+, Update on delete, Preserve history, Date format set to YYYY-MM-DD, an explicit YYYY-MM-DD date property (no filename fallback) and one lastWatched date rule including disabled rules. Reserve date, watch and watchHistory from other outputs. Turning this off resets ownership for all targets.')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.options.reconcileWatchDates)
+                .onChange(async value => {
+                    if (value && (!this.app.loadLocalStorage || !this.app.saveLocalStorage)) {
+                        toggle.setValue(false);
+                        new Notice('Watch date reconciliation requires Obsidian 1.8.7 or newer.');
+                        return;
+                    }
+                    if (!value) {
+                        try {
+                            resetWatchOwnership(this.app);
+                        } catch {
+                            toggle.setValue(true);
+                            const message = 'Could not reset ownership. Reconciliation is still enabled. Free local storage and try again.';
+                            if (this.watchStatus) this.watchStatus.textContent = message;
+                            new Notice(message);
+                            return;
+                        }
+                    }
+                    this.plugin.settings.options.reconcileWatchDates = value;
+                    const { rules, options } = this.plugin.settings;
+                    if (value && !rules.some(rule => rule.enabled && tracksWatchDates(rule, rules, options))) {
+                        new Notice('Reconciliation is inactive until the watch date requirements are met.');
+                    }
+                    await this.saveOptions();
+                })
+            );
+
+        this.watchStatus = containerEl.createDiv('watch-status');
+        this.watchStatus.setAttribute('role', 'status');
+        this.updateWatchStatus();
+
+        new Setting(containerEl)
             .setName('Date format')
             .setDesc('Format for date values (uses moment.js format)')
             .addText(text => text
@@ -450,6 +531,7 @@ class BacklinkMetadataSettingTab extends PluginSettingTab {
                 .setValue(this.plugin.settings.options.dateFormat)
                 .onChange((value) => {
                     this.plugin.setDateFormat(value || 'YYYY-MM-DD');
+                    this.updateWatchStatus();
                     this.debouncedSaveSettings();
                 })
             );
@@ -788,6 +870,7 @@ class BacklinkMetadataSettingTab extends PluginSettingTab {
                 return;
             } finally {
                 this.savingRules.delete(rule.id);
+                this.updateWatchStatus();
                 saveButton.disabled = false;
             }
             if (!this.plugin.settings.rules.includes(replacement) || this.ruleDrafts.get(rule.id) !== rule

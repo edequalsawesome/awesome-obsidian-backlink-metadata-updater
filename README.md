@@ -74,7 +74,8 @@ Type: append_unique_link
 
 ### Plugin Options
 - **Preserve History**: Keep track of all updates in separate history fields
-- **Update on Delete**: Remove generated source links and date/title objects when a source link is removed, a source note is deleted, or a source is renamed. Cleanup uses currently matching rules. Plain date fields and history are preserved because they may describe other sources
+- **Update on Delete**: Remove generated source links and date/title objects when a source link is removed, a source note is deleted, or a source is renamed. Cleanup uses currently matching rules. By default, plain date fields and history are preserved because they may describe other sources
+- **Reconcile watch dates** (off by default) lets a corrected source date move `lastWatched` backward. Enable Update on delete and Preserve history, use `YYYY-MM-DD`, and configure one Date rule for `lastWatched` (disabled rules count). Use Obsidian 1.8.7 or newer. Reserve `watchHistory`, `watch` and `date` from other output rules. Other configurations retain the usual behavior.
 - **Date Format**: Customize date format (uses moment.js format strings)
 - **Debounce Delay**: Control processing delay for rapid edits
 - **Enable Logging**: Debug logging to browser console
@@ -85,6 +86,18 @@ Type: append_unique_link
 - `append_link`: Add source file link to an array
 - `append_unique_link`: Add source link only if not already present
 - `replace_link`: Replace field with source link
+
+### What happens when you correct a viewing date?
+
+With reconciliation enabled, two links from the same note count once. Two notes can supply the same date. Removing the last link, deleting the source or moving it outside the rule removes its contribution. The date stays in history while another tracked source supplies it. Renaming a source within the rule moves its contribution.
+
+Use a `date` property in `YYYY-MM-DD` format on each linking source. For tag-based rules, put the required tag in the target’s `tags` property. Body-only tags cannot confirm eligibility during a write. Reconciliation ignores undated new sources. A missing date on a linking source defers removals. A previously tracked source with a missing date defers the whole update. It checks matching source notes each time it updates a target, so large source folders can slow down bulk processing.
+
+**Ownership stays on this device.** Obsidian's vault-specific local storage holds source paths, dates and the original values for each target. It does not sync with the notes. Use one device for reconciliation. Records can persist after you disable the option or remove the plugin. Reconciled history can exceed the usual 100 entries. The plugin keeps that exemption for existing oversized viewing histories after a reset to avoid truncating them.
+
+Existing dates stay put, including mistakes from before you enabled this option. Process existing sources to start tracking future changes. If you change either target property manually, the plugin preserves your edits and stops updating both properties on that target, including new dates. An older change event delivered after a newer write completes can look like a manual edit and pause updates as well. Changing the rule identity, source pattern or target criteria also pauses existing records. Unsupported property formats are left alone. To resume after a manual edit or rule change, turn reconciliation off and back on. This resets ownership for **all targets** on this device and treats existing dates as manual. Moving the target or clearing local storage can make previous dates indistinguishable from manual entries.
+
+Before removing a date, the plugin reads every matching source. Missing indexes, unresolved links and ambiguous Markdown can defer additions, corrections and removals indefinitely. Even ordinary text such as a dollar sign or a less-than sign before a link can look like math or HTML to the plugin. Resolve the ambiguity first. Run Retry pending backlink cleanup after indexing, before unloading the plugin. Pending work lives in memory. Changes made while the plugin is off aren't replayed. If you restore or replace notes offline, reset reconciliation before processing them. The plugin cannot distinguish a replacement with identical path, creation time and viewing properties. If local storage fails, reset before reloading.
 
 ## Best Practices
 

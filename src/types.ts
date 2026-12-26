@@ -26,6 +26,7 @@ export type ValueType =
 export interface PluginOptions {
     preserveHistory: boolean;
     updateOnDelete: boolean;
+    reconcileWatchDates: boolean;
     dateFormat: string;
     debounceMs: number;
     enableLogging: boolean;
@@ -86,6 +87,7 @@ export const DEFAULT_SETTINGS: BacklinkMetadataSettings = {
     options: {
         preserveHistory: true,
         updateOnDelete: false,
+        reconcileWatchDates: false,
         dateFormat: 'YYYY-MM-DD',
         debounceMs: 1000,
         enableLogging: false
