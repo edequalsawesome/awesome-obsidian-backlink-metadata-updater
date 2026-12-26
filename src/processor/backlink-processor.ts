@@ -1,6 +1,7 @@
-import { App, TFile, moment, getLinkpath } from 'obsidian';
+import { App, TFile, Notice, moment, getLinkpath, getFrontMatterInfo, parseYaml } from 'obsidian';
 import { Rule, ProcessingContext, ValueType, PluginOptions } from '../types';
 import { DateExtractor } from '../utils/date-extractor';
+import { hasWatchTag, isWatchQuarantined, checkWatchOwnership, matchesWatchValues, observeActiveWrite, hasPendingWatchEvent, retireWatchTarget, tracksWatchDates, validWatchDate, watchKey, watchRecord, writeWatchDates } from './watch-dates';
 import { RuleEngine } from '../engine/rule-engine';
 
 const MAX_HISTORY_ENTRIES = 100;
@@ -53,9 +54,9 @@ export class BacklinkProcessor {
     /**
      * Process a file immediately (for bulk operations)
      */
-    async processFile(file: TFile, rules: Rule[], options: PluginOptions): Promise<void> {
+    async processFile(file: TFile, rules: Rule[], options: PluginOptions, refreshed?: Set<TFile>): Promise<void> {
         const sourcePath = file.path;
-        return this.runForSource(sourcePath, () => this.processFileNow(file, rules, options, sourcePath));
+        return this.runForSource(sourcePath, () => this.processFileNow(file, rules, options, sourcePath, refreshed));
     }
 
     private runForSource<T>(path: string, operation: () => Promise<T>): Promise<T> {
@@ -69,7 +70,7 @@ export class BacklinkProcessor {
         return next;
     }
 
-    private async processFileNow(file: TFile, rules: Rule[], options: PluginOptions, sourcePath: string): Promise<void> {
+    private async processFileNow(file: TFile, rules: Rule[], options: PluginOptions, sourcePath: string, refreshed?: Set<TFile>): Promise<void> {
         if (this.stopped || file.extension !== 'md') return;
         if (file.path !== sourcePath || this.app.vault.getAbstractFileByPath(sourcePath) !== file) return;
         try {
@@ -88,7 +89,7 @@ export class BacklinkProcessor {
                 return; // No links to process
             }
 
-            // Process each linked file
+            const watchErrors: unknown[] = [];
             for (const linkPath of outgoingLinks) {
                 if (this.stopped) return;
                 if (file.path !== sourcePath || this.app.vault.getAbstractFileByPath(sourcePath) !== file) return;
@@ -98,8 +99,9 @@ export class BacklinkProcessor {
                     continue; // Skip if not a valid file
                 }
 
-                await this.processFileLink(file, targetFile, rules, options);
+                await this.processFileLink(file, targetFile, rules, options, watchErrors, refreshed);
             }
+            if (watchErrors.length) throw watchErrors[0];
         } catch (error) {
             console.error(`Error processing file ${file.path}:`, error);
             throw error;
@@ -113,7 +115,9 @@ export class BacklinkProcessor {
         sourceFile: TFile,
         targetFile: TFile,
         rules: Rule[],
-        options: PluginOptions
+        options: PluginOptions,
+        watchErrors: unknown[],
+        refreshed?: Set<TFile>
     ): Promise<void> {
         // Find applicable rules for this file combination
         const applicableRules = this.ruleEngine.findApplicableRules(sourceFile, targetFile, rules);
@@ -122,6 +126,15 @@ export class BacklinkProcessor {
             console.log(`BacklinkProcessor: Found ${applicableRules.length} applicable rules for ${sourceFile.path} -> ${targetFile.path}`);
         }
 
+        const unmatched = rules.find(rule => tracksWatchDates(rule, rules, options) && rule.targetTag && !applicableRules.includes(rule)
+            && this.ruleEngine.matchesSourcePattern(rule, sourceFile));
+        if (unmatched?.targetTag && targetFile.extension === 'md') {
+            const path = targetFile.path;
+            if ((this.watchIndex.get(sourceFile.path)?.has(path) || await this.tagIndexPending(targetFile, unmatched.targetTag))
+                && !this.stopped && targetFile.path === path && this.app.vault.getAbstractFileByPath(path) === targetFile) {
+                this.deferWatch(targetFile, sourceFile);
+            }
+        }
         if (applicableRules.length === 0) {
             return; // No rules apply
         }
@@ -133,6 +146,26 @@ export class BacklinkProcessor {
             if (sourceFile.path !== sourcePath || this.app.vault.getAbstractFileByPath(sourcePath) !== sourceFile) return;
             if (options.enableLogging) {
                 console.log(`BacklinkProcessor: Applying rule ${rule.name} to ${targetFile.path}`);
+            }
+            if (typeof this.app.loadLocalStorage === 'function' && typeof this.app.saveLocalStorage === 'function' && tracksWatchDates(rule, rules, options)) {
+                if (refreshed?.has(targetFile)) {
+                    this.deferredWatch.get(targetFile)?.add(sourceFile);
+                    continue;
+                }
+                refreshed?.add(targetFile);
+                const path = targetFile.path;
+                const stillCurrent = () => !this.stopped && targetFile.path === path && this.app.vault.getAbstractFileByPath(path) === targetFile;
+                const completed = await this.refreshWatchDates(targetFile, rule, rules, options).catch(error => {
+                    if (stillCurrent()) this.deferWatch(targetFile, sourceFile);
+                    watchErrors.push(error);
+                    return false;
+                });
+                if (!completed) {
+                    if (stillCurrent()) this.deferWatch(targetFile, sourceFile);
+                    continue;
+                }
+                this.deferredWatch.delete(targetFile);
+                continue;
             }
             await this.applyRule(sourceFile, targetFile, rule, options, rules.map(rule => rule.updateField));
         }
@@ -341,6 +374,9 @@ export class BacklinkProcessor {
     private addToHistory(frontMatter: any, field: string, value: any, context: ProcessingContext): void {
         // Use custom history field names for specific fields
         const historyField = this.getHistoryField(field);
+        const oversized = historyField === 'watchHistory' && Array.isArray(frontMatter[historyField])
+            && frontMatter[historyField].length > MAX_HISTORY_ENTRIES
+            && (isWatchQuarantined(this.app, context.targetFile) || !!this.app.loadLocalStorage?.('backlink-metadata-updater:watch-reset'));
 
         if (!Array.isArray(frontMatter[historyField])) {
             const existing = Object.prototype.hasOwnProperty.call(frontMatter, historyField) ? frontMatter[historyField] : undefined;
@@ -372,7 +408,12 @@ export class BacklinkProcessor {
         }
 
         // Cap history array size
-        if (frontMatter[historyField].length > MAX_HISTORY_ENTRIES) {
+        if (!oversized && frontMatter[historyField].length > MAX_HISTORY_ENTRIES) {
+            if (historyField === 'watchHistory') {
+                const file = this.app.vault.getAbstractFileByPath(context.targetFile);
+                const saved = this.app.loadLocalStorage?.(watchKey(context.targetFile));
+                if (file instanceof TFile && saved?.version === 1 && saved.created === file.stat.ctime) return;
+            }
             frontMatter[historyField] = frontMatter[historyField].slice(-MAX_HISTORY_ENTRIES);
         }
     }
@@ -480,9 +521,10 @@ export class BacklinkProcessor {
         let processed = 0;
         const BATCH_SIZE = 20;
 
+        const refreshed = new Set<TFile>();
         for (const file of allFiles) {
             if (this.stopped) return;
-            await this.processFile(file, rules, options);
+            await this.processFile(file, rules, options, refreshed);
             processed++;
 
             if (onProgress) {
@@ -499,31 +541,261 @@ export class BacklinkProcessor {
     /**
      * Clean up metadata when links are removed
      */
-    async cleanupRemovedLinks(sourceFile: TFile, removedLinks: string[], rules: Rule[], options: PluginOptions, sourcePath = sourceFile.path): Promise<boolean> {
+    async cleanupRemovedLinks(sourceFile: TFile, removedLinks: string[], rules: Rule[], options: PluginOptions, sourcePath = sourceFile.path, watchOnly = false): Promise<boolean> {
         if (!options.updateOnDelete) return false;
         if (removedLinks.length === 0) return true;
-        return this.runForSource(sourcePath, () => this.cleanupRemovedLinksNow(sourceFile, removedLinks, rules, options, sourcePath));
+        return this.runForSource(sourcePath, () => this.cleanupRemovedLinksNow(sourceFile, removedLinks, rules, options, sourcePath, watchOnly));
     }
 
-    private async cleanupRemovedLinksNow(sourceFile: TFile, removedLinks: string[], rules: Rule[], options: PluginOptions, sourcePath: string): Promise<boolean> {
+    private async cleanupRemovedLinksNow(sourceFile: TFile, removedLinks: string[], rules: Rule[], options: PluginOptions, sourcePath: string, watchOnly: boolean): Promise<boolean> {
         if (!options.updateOnDelete) return false;
 
         for (const linkPath of removedLinks) {
             if (this.stopped || !options.updateOnDelete) return false;
             const targetFile = this.app.vault.getAbstractFileByPath(linkPath);
-            if (!(targetFile instanceof TFile) || targetFile.extension !== 'md') continue;
+            const tracked = options.reconcileWatchDates && this.watchIndex.get(sourcePath)?.has(linkPath);
+            if (!(targetFile instanceof TFile) || targetFile.extension !== 'md') {
+                if (tracked) return false;
+                continue;
+            }
+            if (tracked && !this.app.metadataCache.getFileCache(targetFile)) return false;
 
             const applicableRules = this.ruleEngine.findApplicableRules({ ...sourceFile, path: sourcePath } as TFile, targetFile, rules);
 
+            if (tracked
+                && rules.some(rule => tracksWatchDates(rule, rules, options) && rule.targetTag && !applicableRules.includes(rule))) return false;
             for (const rule of applicableRules) {
                 if (this.stopped || !options.updateOnDelete) return false;
+                if (typeof this.app.loadLocalStorage === 'function' && typeof this.app.saveLocalStorage === 'function' && tracksWatchDates(rule, rules, options)) {
+                    if (!await this.refreshWatchDates(targetFile, rule, rules, options, sourcePath)) return false;
+                    continue;
+                }
                 const current = this.app.vault.getAbstractFileByPath(sourcePath);
                 if (current instanceof TFile && current.extension === 'md'
-                    && this.extractOutgoingLinks(current, rules).includes(linkPath)) break;
+                    && this.extractOutgoingLinks(current, rules).includes(linkPath)) continue;
+                if (watchOnly) continue;
                 await this.removeFromMetadata(targetFile, rule.updateField, sourcePath, rule.valueType);
             }
         }
         return true;
+    }
+
+    private deferredWatch = new Map<TFile, Set<TFile>>();
+
+    private deferWatch(target: TFile, source: TFile): void {
+        const pending = this.deferredWatch.get(target) ?? new Set<TFile>();
+        if (!pending.size) new Notice('Watch dates deferred for ' + target.path + '. Retry pending backlink cleanup after indexing.');
+        pending.add(source);
+        this.deferredWatch.set(target, pending);
+    }
+
+    get deferredCount(): number {
+        return this.deferredWatch.size;
+    }
+
+    async retryWatchDates(rules: Rule[], options: PluginOptions): Promise<void> {
+        const rule = rules.find(candidate => tracksWatchDates(candidate, rules, options));
+        if (!rule) return;
+        for (const target of [...this.deferredWatch.keys()]) {
+            if (this.stopped) return;
+            try {
+                if (await this.refreshWatchDates(target, rule, rules, options)) this.deferredWatch.delete(target);
+            } catch (error) {
+                if (!this.stopped) new Notice('Watch date retry failed for ' + target.path + ': ' + String(error));
+            }
+        }
+    }
+
+    async observeWatchTarget(file: TFile, data?: string): Promise<void> {
+        const atEvent = watchRecord(this.app, file);
+        if (atEvent?.conflicted || (!atEvent && !hasPendingWatchEvent(file))) return;
+        const cache = this.app.metadataCache.getFileCache(file);
+        let values = cache?.frontmatter;
+        if (data !== undefined || !values) {
+            const info = getFrontMatterInfo(data ?? await this.app.vault.read(file));
+            try {
+                values = info.exists ? parseYaml(info.frontmatter) : undefined;
+            } catch {
+                values = undefined;
+            }
+        }
+        const { lastWatched, watchHistory } = values ?? {};
+        if (atEvent && matchesWatchValues(atEvent, { lastWatched, watchHistory })) return;
+        if (observeActiveWrite(file, { lastWatched, watchHistory }) || !atEvent) return;
+        checkWatchOwnership(this.app, file, { lastWatched, watchHistory }, atEvent);
+    }
+
+    private watchIndex = new Map<string, Set<string>>();
+
+    forgetWatchTarget(path: string, moved?: TFile): void {
+        retireWatchTarget(this.app, path, moved);
+        for (const [source, targets] of this.watchIndex) {
+            targets.delete(path);
+            if (!targets.size) this.watchIndex.delete(source);
+        }
+        for (const file of this.deferredWatch.keys()) {
+            if (file === moved || file.path === path || this.app.vault.getAbstractFileByPath(file.path) !== file) this.deferredWatch.delete(file);
+        }
+    }
+
+    seedWatchTarget(file: TFile): void {
+        for (const [source] of watchRecord(this.app, file)?.sources ?? []) this.rememberWatchTarget(source, file.path);
+    }
+
+    private rememberWatchTarget(source: string, target: string): void {
+        const targets = this.watchIndex.get(source) ?? new Set<string>();
+        targets.add(target);
+        this.watchIndex.set(source, targets);
+    }
+
+    watchTargets(path: string): string[] {
+        return [...(this.watchIndex.get(path) ?? [])];
+    }
+
+    private refreshWatchDates(target: TFile, rule: Rule, rules: Rule[], options: PluginOptions, removed?: string): Promise<boolean> {
+        return this.runForSource('\0watch:' + target.path, () => this.refreshWatchDatesNow(target, rule, rules, options, removed));
+    }
+
+    private async tagIndexPending(target: TFile, tag: string): Promise<boolean> {
+        if (!this.app.metadataCache.getFileCache(target)) return true;
+        try {
+            const info = getFrontMatterInfo(await this.app.vault.read(target));
+            return info.exists && hasWatchTag(parseYaml(info.frontmatter)?.tags, tag);
+        } catch {
+            return true;
+        }
+    }
+
+    private async refreshWatchDatesNow(target: TFile, rule: Rule, rules: Rule[], options: PluginOptions, removed?: string): Promise<boolean> {
+        const targetPath = target.path;
+        const prior = watchRecord(this.app, target);
+        if (prior === undefined) {
+            if (!this.stopped) new Notice('Watch dates paused for ' + target.path + '. Check local ownership and Obsidian version.');
+            return false;
+        }
+        if (prior?.conflicted) return true;
+        if (rule.targetTag && !prior) {
+            if (!this.ruleEngine.matchesTargetCriteria(rule, target)) return !(await this.tagIndexPending(target, rule.targetTag));
+        }
+        if (removed && !prior?.sources.some(([path]) => path === removed)) return true;
+        const tracked = new Map(prior?.sources);
+        const sources: [string, string][] = [];
+
+        let missingDate = false;
+        const inputs = this.app.vault.getMarkdownFiles().filter(file => this.ruleEngine.matchesSourcePattern(rule, file));
+        const snapshot = inputs.map(file => ({ file, path: file.path, modified: file.stat.mtime, cache: this.app.metadataCache.getFileCache(file) }));
+        for (const { file, cache } of snapshot) {
+            if (!cache || (cache.frontmatterLinks?.length && !cache.frontmatter)) return false;
+            if (this.extractOutgoingLinks(file, rules).includes(target.path)) {
+                const date = cache.frontmatter?.date;
+                if (!validWatchDate(date)) {
+                    if (tracked.has(file.path)) return false;
+                    missingDate = true;
+                    continue;
+                }
+                sources.push([file.path, date]);
+            }
+        }
+
+        // A partial index can contain other valid links while omitting this target.
+        const dates = new Set(sources.map(([, date]) => date));
+        const retiring = new Set([...tracked.values()].filter(date => !dates.has(date)));
+        const linked = new Map(sources);
+        const sharedChange = [...tracked].some(([path, date]) => dates.has(date) && linked.get(path) !== date);
+        const pending = this.deferredWatch.get(target);
+        if (pending || removed || sharedChange || retiring.size || sources.some(([path, date]) => tracked.get(path) !== date)) {
+            if (retiring.size && missingDate) return false;
+            for (const { file, cache } of snapshot) {
+                if (this.stopped) return false;
+                if (!pending?.has(file) && !sharedChange && !retiring.size && file.path !== removed && (!linked.has(file.path) || linked.get(file.path) === tracked.get(file.path))) continue;
+                if (!cache) return false;
+                let text = await this.app.vault.read(file);
+                const info = getFrontMatterInfo(text);
+                let properties: Record<string, unknown> | undefined;
+                try {
+                    properties = info.exists ? parseYaml(info.frontmatter) : undefined;
+                } catch {
+                    return false;
+                }
+                const date = properties?.date;
+                if (linked.has(file.path)) {
+                    if (linked.get(file.path) !== date) return false;
+                    const hasLink = [...(cache.links ?? []), ...(cache.frontmatterLinks ?? [])].some(link => {
+                        if (!link.original || this.app.metadataCache.getFirstLinkpathDest(getLinkpath(link.link), file.path) !== target) return false;
+                        if ('key' in link) {
+                            const key = link.key.split('.')[0];
+                            if (rules.some(rule => rule.updateField === key || this.getHistoryField(rule.updateField) === key)) return false;
+                            const value = properties?.[key];
+                            return (Array.isArray(value) ? value : [value]).some(item => typeof item === 'string' && item.trim() === link.original);
+                        }
+                        const offset = link.position?.start.offset ?? text.indexOf(link.original);
+                        if (offset < info.contentStart) return false;
+                        if (offset < 0 || !text.startsWith(link.original, offset)) return false;
+                        if (/ {4}|\t/.test(text.slice(text.lastIndexOf('\n', offset - 1) + 1, offset))) return false;
+                        const preceding = text.slice(info.contentStart, offset);
+                        // Only strip simple inline spans. Mixed contexts need a fresh index.
+                        if (/\\[`~%<!]|``|~~~|%%|<|\$/.test(preceding)) return false;
+                        const prefix = preceding.replace(/`[^`\n]+`/g, '');
+                        return !/[!\\]$/.test(prefix) && !prefix.includes('`');
+                    });
+                    if (!hasLink) return false;
+                    continue;
+                }
+                if (pending?.has(file) && !tracked.has(file.path) && !retiring.size && !validWatchDate(date)) continue;
+                if (!pending?.has(file) && !tracked.has(file.path) && validWatchDate(date) && !retiring.has(date)) continue;
+                // YAML escape sequences can hide link delimiters from a raw text scan.
+                for (const [key, value] of Object.entries(properties ?? {})) {
+                    let decoded = JSON.stringify(value);
+                    if (!decoded?.includes('[[') && !decoded?.includes('](')) continue;
+                    if (decoded !== JSON.stringify(cache.frontmatter?.[key])) return false;
+                    for (const link of cache.frontmatterLinks ?? []) {
+                        if (link.original && link.key.split('.')[0] === key) decoded = decoded.replace(link.original, '');
+                    }
+                    if (decoded.includes('[[') || decoded.includes('](')) return false;
+                }
+                for (const embed of cache.embeds ?? []) {
+                    if (embed.original && !text.includes('\\' + embed.original)) text = text.replace(embed.original, '');
+                }
+                for (const link of [...(cache.links ?? []), ...(cache.frontmatterLinks ?? [])]) {
+                    const destination = this.app.metadataCache.getFirstLinkpathDest(getLinkpath(link.link), file.path);
+                    if (destination === target) return false;
+                    if (!destination && !/^(https?:|mailto:)/i.test(link.link)) {
+                        const name = getLinkpath(link.link).split('/').pop()?.replace(/\.md$/i, '');
+                        if (!link.original || !name || name.includes('%')
+                            || name.normalize().toLowerCase() === target.basename.normalize().toLowerCase()) return false;
+                    }
+                    if (link.original && !link.original.slice(2).includes('[[')) text = text.replace(link.original, '');
+                }
+                text = text.replace(/\[[^\][\n]*\]\((?:https?:|mailto:)[^\s[\]()]+\)/gi, '');
+                if (text.includes('[[') || /\](?:\(|\[)/.test(text)) return false;
+            }
+        }
+
+        if (this.stopped || target.path !== targetPath) return false;
+        const complete = await writeWatchDates(this.app, target, rule, () => {
+            if (this.stopped || !tracksWatchDates(rule, rules, options)) return;
+            const witness = sources[0]?.[0] ?? prior?.sources[0]?.[0];
+            if (witness && !this.ruleEngine.findApplicableRules({ path: witness } as TFile, target, rules).includes(rule)) return;
+            if (snapshot.some(({ file, path, modified, cache }) => file.path !== path || file.stat.mtime !== modified
+                || this.app.vault.getAbstractFileByPath(path) !== file || this.app.metadataCache.getFileCache(file) !== cache)) return;
+            if (this.app.vault.getMarkdownFiles().filter(file => this.ruleEngine.matchesSourcePattern(rule, file)).length !== inputs.length) return;
+            for (const [path] of sources) this.rememberWatchTarget(path, target.path);
+            return sources;
+        });
+        if (complete) {
+            const saved = watchRecord(this.app, target);
+            if (saved === undefined) return false;
+            this.deferredWatch.delete(target);
+            const current = new Map(saved?.sources);
+            for (const path of tracked.keys()) {
+                if (!current.has(path)) {
+                    const targets = this.watchIndex.get(path);
+                    targets?.delete(target.path);
+                    if (!targets?.size) this.watchIndex.delete(path);
+                }
+            }
+        }
+        return complete;
     }
 
     /**
@@ -570,5 +842,7 @@ export class BacklinkProcessor {
             clearTimeout(timeout);
         }
         this.processingQueue.clear();
+        this.deferredWatch.clear();
+        this.watchIndex.clear();
     }
 }

@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { build } from 'esbuild';
 import { runInNewContext } from 'node:vm';
 import { test } from 'node:test';
+import { load, JSON_SCHEMA } from 'js-yaml';
 
 const require = createRequire(import.meta.url);
 class TFile {
@@ -70,6 +71,8 @@ const obsidian = {
     TFile, Plugin, PluginSettingTab: class { constructor(app, plugin) { this.app = app; this.plugin = plugin; } },
     Modal: class { constructor() { this.contentEl = new Element(); } open() { openedModal = this; this.onOpen(); } close() { this.onClose(); } }, FuzzySuggestModal: class { constructor() { this.contentEl = new Element(); } open() { openedModal = this; this.onOpen(); } close() { this.onClose(); } }, Notice: class { constructor(message) { notices.push(message); } }, Setting, ButtonComponent: class extends Control { constructor(parent) { super(parent, 'button'); } },
     moment: require('moment'),
+    getFrontMatterInfo: text => ({ contentStart: text.startsWith('---\n') ? text.indexOf('\n---', 4) + 4 : 0, exists: text.startsWith('---\n'), frontmatter: text.split('---')[1] }),
+    parseYaml: yaml => load(yaml, { schema: JSON_SCHEMA }),
     getAllTags: cache => [...(cache.tags || []).map(t => t.tag), ...(Array.isArray(cache.frontmatter?.tags) ? cache.frontmatter.tags : (cache.frontmatter?.tags || '').split(/[ ,]+/)).filter(Boolean).map(t => '#' + t.replace(/^#/, ''))],
     getLinkpath: link => link.split('#')[0],
 };
@@ -877,4 +880,1080 @@ test('failed deferred Add/Delete restores current connected control and preserve
             plugin.onunload();
         }
     }
+});
+
+async function viewing(extra = {}, initial = {}) {
+    const state = vault();
+    const { source, target, caches } = state;
+    const storage = new Map();
+    state.app.vault.read = async file => {
+        const cache = caches.get(file.path);
+        return '---\ndate: ' + cache?.frontmatter?.date + '\n---\n' + (cache?.links ?? []).map(link => link.original).join('\n');
+    };
+    state.app.loadLocalStorage = key => structuredClone(storage.get(key) ?? null);
+    state.app.saveLocalStorage = (key, value) => storage.set(key, structuredClone(value));
+    const fm = caches.get(target.path).frontmatter = initial;
+    const data = caches.get(source.path);
+    data.frontmatter.date = '2026-10-07';
+    data.links[0].original = '[[note]]';
+    data.links.push(...data.links);
+    const plugin = await loadedPlugin(state, { preserveHistory: true, reconcileWatchDates: true, ...extra });
+    plugin.settings.rules = [{ ...rule, updateField: 'lastWatched', valueType: 'date' }];
+    const edit = async (file = source) => {
+        await plugin.handleFileModify(file);
+        await waitForTimers();
+    };
+    await edit();
+    return { ...state, plugin, fm, data, edit, storage };
+}
+
+test('watch dates stay historical by default and reconcile only after the last link', async () => {
+    for (const enabled of [false, true]) {
+        const { plugin, source, fm, data, edit } = await viewing({ reconcileWatchDates: enabled });
+        await plugin.processor.processFile(source, plugin.settings.rules, plugin.settings.options);
+        data.links.pop();
+        await edit();
+        assert.deepEqual([...fm.watchHistory], ['2026-10-07']);
+        data.frontmatter.date = '2026-10-04';
+        await edit();
+        assert.equal(fm.lastWatched, enabled ? '2026-10-04' : '2026-10-07');
+        assert.equal(fm.watchHistory.length, enabled ? 1 : 2);
+        data.links.pop();
+        await edit();
+        if (enabled) assert.deepEqual(fm, {});
+        else assert.equal(fm.lastWatched, '2026-10-07');
+    }
+});
+
+test('shared viewing dates survive rename, backdating, deletion and a failed cleanup retry', async () => {
+    const { plugin, source, fm, data, edit, files, caches, app } = await viewing();
+    const other = new TFile('Sources/other.md');
+    files.set(other.path, other);
+    caches.set(other.path, structuredClone(data));
+    await edit(other);
+    const old = source.path;
+    files.delete(old);
+    caches.delete(old);
+    source.path = 'Sources/moved.md';
+    files.set(source.path, source);
+    caches.set(source.path, data);
+    await plugin.handleFileRename(source, old);
+    await waitForTimers();
+    assert.equal(fm.backlinkWatchSources, undefined);
+    data.frontmatter.date = '2026-10-01';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    assert.equal(fm.watchHistory.length, 2);
+    files.delete(other.path);
+    const write = app.fileManager.processFrontMatter;
+    app.fileManager.processFrontMatter = async () => { throw Error('busy'); };
+    await plugin.handleFileDelete(other);
+    assert.equal(fm.lastWatched, '2026-10-07');
+    app.fileManager.processFrontMatter = write;
+    await plugin.retryCleanup();
+    assert.deepEqual([...fm.watchHistory], ['2026-10-01']);
+    assert.equal(fm.lastWatched, '2026-10-01');
+    files.delete(source.path);
+    await plugin.handleFileDelete(source);
+    assert.deepEqual(fm, {});
+});
+
+test('missing and unresolved source caches defer cleanup, and restored links cancel it', async () => {
+    const { plugin, source, fm, data, edit, caches } = await viewing();
+    caches.delete(source.path);
+    await edit();
+    assert.equal(plugin.pendingCleanup.size, 1);
+    plugin.app.vault.read = async () => '---\ndate: 2026-10-07\n---\n[[note]]';
+    caches.set(source.path, {});
+    await edit();
+    assert.equal(plugin.pendingCleanup.size, 1);
+    caches.set(source.path, { links: [{ link: 'unresolved' }] });
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    caches.set(source.path, data);
+    await edit();
+    assert.equal(plugin.pendingCleanup.size, 0);
+    assert.equal(fm.lastWatched, '2026-10-07');
+    plugin.app.vault.read = async () => '';
+    data.links = [];
+    await edit();
+    assert.deepEqual(fm, {});
+});
+
+test('legacy values survive removal and manual or malformed metadata freezes reconciliation', async () => {
+    const legacy = { lastWatched: '2026-10-07', watchHistory: ['2026-10-07'] };
+    const { data, fm, edit } = await viewing({}, structuredClone(legacy));
+    data.frontmatter.date = '2026-10-08';
+    await edit();
+    data.links = [];
+    await edit();
+    assert.equal(JSON.stringify(fm), JSON.stringify(legacy));
+    for (const change of [{ lastWatched: '2026-09-01' }, { watchHistory: ['manual'] }]) {
+        const state = await viewing();
+        Object.assign(state.fm, change);
+        const before = JSON.stringify(state.fm);
+        state.data.links = [];
+        await state.edit();
+        assert.equal(JSON.stringify(state.fm), before);
+    }
+});
+
+test('unprocessed sources protect shared dates and cold-start deletion uses local proof', async () => {
+    const { source, files, caches, data, fm, plugin } = await viewing();
+    const other = new TFile('Sources/other.md');
+    files.set(other.path, other);
+    caches.set(other.path, structuredClone(data));
+    files.delete(source.path);
+    await plugin.handleFileDelete(source);
+    assert.equal(fm.lastWatched, '2026-10-07');
+    caches.delete(other.path);
+    plugin.fileContentCache.clear();
+    plugin.seedSourceCache();
+    files.delete(other.path);
+    await plugin.handleFileDelete(other);
+    assert.deepEqual(fm, {});
+});
+
+test('failed rename followed by processing and retry cannot strand the old date', async () => {
+    const { source, files, caches, data, fm, plugin, app, edit } = await viewing();
+    const old = source.path;
+    files.delete(old);
+    caches.delete(old);
+    source.path = 'Sources/new.md';
+    files.set(source.path, source);
+    caches.set(source.path, data);
+    const write = app.fileManager.processFrontMatter;
+    app.fileManager.processFrontMatter = async () => {
+        app.fileManager.processFrontMatter = write;
+        throw Error('busy');
+    };
+    await plugin.handleFileRename(source, old);
+    await waitForTimers();
+    await plugin.retryCleanup();
+    data.frontmatter.date = '2026-10-02';
+    await edit();
+    assert.deepEqual([...fm.watchHistory], ['2026-10-02']);
+    files.delete(source.path);
+    await plugin.handleFileDelete(source);
+    assert.deepEqual(fm, {});
+});
+
+test('partial caches cannot erase a date or replace it with a filename fallback', async () => {
+    const { source, caches, data, fm, edit, app } = await viewing();
+    data.frontmatter.date = '2026-10-09';
+    await edit();
+    caches.set(source.path, { links: data.links });
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-09');
+    app.vault.read = async () => '[[note]]';
+    caches.set(source.path, { sections: [{}] });
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-09');
+    app.vault.read = async () => 'No more links';
+    await edit();
+    assert.deepEqual(fm, {});
+});
+
+test('note-supplied proof and malformed local data cannot authorize deletion', async () => {
+    const { storage, fm, data, edit } = await viewing();
+    fm.backlinkWatchSources = JSON.stringify([...storage.values()][0]);
+    for (const key of storage.keys()) storage.set(key, { version: 1, sources: 'bad' });
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    assert.deepEqual([...fm.watchHistory], ['2026-10-07']);
+});
+
+test('a partial cache with another resolved link cannot erase a live viewing link', async () => {
+    const { files, data, fm, edit, app } = await viewing();
+    const other = new TFile('Other.md');
+    files.set(other.path, other);
+    data.links = [{ link: other.path, original: '[[Other]]' }];
+    app.vault.read = async () => '[[Other]] [[note]]';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    app.vault.read = async () => '- [x] done [[Other]]';
+    await edit();
+    assert.deepEqual(fm, {});
+});
+
+test('cold-start edits and unindexed shared links use local records and source text', async () => {
+    const { plugin, app, source, files, caches, data, fm, edit } = await viewing();
+    const other = new TFile('Sources/shared.md');
+    files.set(other.path, other);
+    caches.set(other.path, {});
+    caches.delete(source.path);
+    plugin.fileContentCache.clear();
+    plugin.processor.watchIndex.clear();
+    plugin.seedSourceCache();
+    data.links = [];
+    caches.set(source.path, data);
+    app.vault.read = async file => file === other ? '[[note]]' : '';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    app.vault.read = async () => '';
+    await plugin.retryCleanup();
+    assert.deepEqual(fm, {});
+});
+
+test('cleanup waits for another source to finish recording shared ownership', async () => {
+    const { plugin, app, source, files, caches, data, fm } = await viewing();
+    const other = new TFile('Sources/shared.md');
+    files.set(other.path, other);
+    caches.set(other.path, { ...data, frontmatter: { date: '2026-10-11' } });
+    const written = deferred();
+    const release = deferred();
+    const write = app.fileManager.processFrontMatter;
+    app.fileManager.processFrontMatter = async (file, callback) => {
+        await write(file, callback);
+        written.resolve();
+        await release.promise;
+    };
+    const processing = plugin.processor.processFile(source, plugin.settings.rules, plugin.settings.options);
+    await written.promise;
+    files.delete(other.path);
+    const deletion = plugin.handleFileDelete(other);
+    release.resolve();
+    await Promise.all([processing, deletion]);
+    assert.deepEqual([...fm.watchHistory], ['2026-10-07']);
+});
+
+test('disabling the toggle retires ownership even when manual values look identical', async () => {
+    const { plugin, fm, data, edit } = await viewing();
+    const tab = plugin.settingTab;
+    tab.containerEl = new Element();
+    tab.display();
+    const toggle = tab.containerEl.querySelectorAll('.setting').find(row => row.name === 'Reconcile watch dates').querySelector('input');
+    await toggle.change(false);
+    fm.watchHistory = ['2026-10-07'];
+    await toggle.change(true);
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    assert.deepEqual(fm.watchHistory, ['2026-10-07']);
+});
+
+test('a replaced target at the same path retains its dates', async () => {
+    const { target, data, fm, edit } = await viewing();
+    target.stat.ctime++;
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('rename with incomplete date and missing target metadata defers removal', async () => {
+    const { plugin, source, target, files, caches, data, fm } = await viewing();
+    const old = source.path;
+    files.delete(old);
+    caches.delete(old);
+    source.path = 'Sources/renamed.md';
+    files.set(source.path, source);
+    caches.set(source.path, { links: data.links });
+    caches.delete(target.path);
+    await plugin.handleFileRename(source, old);
+    assert.equal(plugin.pendingCleanup.size, 1);
+    caches.set(target.path, { frontmatter: fm });
+    await plugin.retryCleanup();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    caches.set(source.path, data);
+    await plugin.retryCleanup();
+    assert.equal(plugin.pendingCleanup.size, 0);
+    await waitForTimers();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('missing frontmatter with live frontmatter links defers retirement', async () => {
+    const { caches, source, fm, app, edit } = await viewing();
+    caches.set(source.path, { frontmatterLinks: [{ key: 'related', link: 'Targets/note.md', original: '[[note]]' }] });
+    app.vault.read = async () => '---\nrelated: "[[note]]"\n---';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('a stale but valid date cannot hide a second source supporting a retiring date', async () => {
+    const { files, caches, source, fm, app, plugin } = await viewing();
+    const other = new TFile('Sources/other.md');
+    files.set(other.path, other);
+    caches.set(other.path, { frontmatter: { date: '2026-10-01' } });
+    app.vault.read = async () => '---\ndate: 2026-10-07\n---\n[[note]]';
+    files.delete(source.path);
+    await plugin.handleFileDelete(source);
+    assert.equal(fm.lastWatched, '2026-10-07');
+    assert.equal(plugin.pendingCleanup.size, 1);
+});
+
+test('adding an explicit date equal to a filename fallback schedules reconciliation', async () => {
+    const { source, target, caches, data, edit, fm } = await viewing();
+    data.links = [];
+    await edit();
+    delete data.frontmatter.date;
+    data.links = [{ link: target.path, original: '[[note]]' }];
+    await edit();
+    assert.deepEqual(fm, {});
+    caches.get(source.path).frontmatter.date = '2026-10-07';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('missing target does not block cleanup of another target', async () => {
+    const { files, caches, data, edit, target, plugin } = await viewing();
+    const other = new TFile('Targets/other.md');
+    files.set(other.path, other);
+    const second = {};
+    caches.set(other.path, { frontmatter: second });
+    data.links.push({ link: other.path, original: '[[other]]' });
+    await edit();
+    assert.equal(second.lastWatched, '2026-10-07');
+    files.delete(target.path);
+    data.links = [];
+    await edit();
+    assert.deepEqual(second, {});
+    assert.equal(plugin.pendingCleanup.size, 1);
+});
+
+test('bulk processing reconciles a shared target once per run', async () => {
+    const { app, files, caches, plugin, data } = await viewing();
+    const other = new TFile('Sources/another.md');
+    files.set(other.path, other);
+    caches.set(other.path, structuredClone(data));
+    let writes = 0;
+    const write = app.fileManager.processFrontMatter;
+    app.fileManager.processFrontMatter = async (...args) => { writes++; await write(...args); };
+    await plugin.processor.processAllFiles(plugin.settings.rules, plugin.settings.options);
+    assert.equal(writes, 1);
+});
+
+test('external links, checkboxes and embeds do not keep a removed viewing date', async () => {
+    const { data, app, fm, edit } = await viewing();
+    data.links = [];
+    data.embeds = [{ original: '![[image.png]]' }];
+    app.vault.read = async () => '- [ ] (todo)\n[reference](https://example.org)\n![[image.png]]';
+    await edit();
+    assert.deepEqual(fm, {});
+});
+
+test('manual ownership conflicts stay paused and do not block another target', async () => {
+    const { files, caches, data, fm, edit } = await viewing();
+    const other = new TFile('Targets/other.md');
+    files.set(other.path, other);
+    const second = {};
+    caches.set(other.path, { frontmatter: second });
+    fm.lastWatched = '2026-10-01';
+    data.links.push({ link: other.path, original: '[[other]]' });
+    await edit();
+    assert.equal(second.lastWatched, '2026-10-07');
+    fm.lastWatched = '2026-10-07';
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    assert.deepEqual(second, {});
+});
+
+test('target edits invalidate ownership even if the original value is later restored', async () => {
+    const { target, fm, data, edit } = await viewing();
+    fm.lastWatched = '2026-10-01';
+    await edit(target);
+    fm.lastWatched = '2026-10-07';
+    await edit(target);
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('deferred backdating retries without another source change', async () => {
+    const { plugin, files, caches, fm, data, edit } = await viewing();
+    const other = new TFile('Sources/another.md');
+    files.set(other.path, other);
+    data.frontmatter.date = '2026-10-02';
+    await edit();
+    assert.equal(plugin.processor.deferredCount, 1);
+    caches.set(other.path, { links: [] });
+    await plugin.retryCleanup();
+    assert.equal(plugin.processor.deferredCount, 0);
+    assert.equal(fm.lastWatched, '2026-10-02');
+});
+
+test('disabling a rule while checking note text prevents deletion', async () => {
+    const { plugin, app, fm, data, source } = await viewing();
+    data.links = [];
+    app.vault.read = async () => {
+        plugin.settings.rules[0].enabled = false;
+        return '';
+    };
+    await plugin.handleFileModify(source);
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('a partial tag index keeps cleanup pending until the target is indexed', async () => {
+    const state = vault();
+    const { app, source, target, caches } = state;
+    const storage = new Map();
+    app.loadLocalStorage = key => structuredClone(storage.get(key) ?? null);
+    app.saveLocalStorage = (key, value) => storage.set(key, structuredClone(value));
+    caches.get(source.path).links[0].original = '[[note]]';
+    app.vault.read = async () => '---\ndate: 2026-10-07\n---\n' + (caches.get(source.path).links.length ? '[[note]]' : '');
+    const plugin = await loadedPlugin(state, { preserveHistory: true, reconcileWatchDates: true });
+    plugin.settings.rules = [{ ...rule, targetFolder: undefined, targetTag: 'tv', updateField: 'lastWatched', valueType: 'date' }];
+    const targetData = caches.get(target.path);
+    targetData.tags = [{ tag: '#tv' }];
+    targetData.frontmatter.tags = ['tv'];
+    caches.delete(target.path);
+    caches.get(source.path).frontmatter.date = '2026-10-07';
+    await plugin.handleFileModify(source);
+    await waitForTimers();
+    assert.equal(plugin.processor.deferredCount, 1);
+    const read = app.vault.read;
+    app.vault.read = async file => file === target ? '---\ntags: [tv]\n---\n' : read(file);
+    caches.set(target.path, {});
+    await plugin.retryCleanup();
+    assert.equal(plugin.processor.deferredCount, 1);
+    caches.set(target.path, targetData);
+    const links = caches.get(source.path).links;
+    caches.get(source.path).links = [];
+    app.vault.read = async () => '---\ndate: 2026-10-07\n---\n[[note]]';
+    await plugin.retryCleanup();
+    assert.equal(plugin.processor.deferredCount, 1);
+    caches.get(source.path).links = links;
+    app.vault.read = read;
+    await plugin.retryCleanup();
+    assert.equal(plugin.processor.deferredCount, 0);
+    assert.equal(targetData.frontmatter.lastWatched, '2026-10-07');
+    caches.set(target.path, {});
+    caches.get(source.path).links = [];
+    await plugin.handleFileModify(source);
+    assert.equal(plugin.pendingCleanup.size, 1);
+    caches.set(target.path, targetData);
+    delete targetData.frontmatter.tags;
+    await plugin.retryCleanup();
+    assert.equal(targetData.frontmatter.lastWatched, '2026-10-07');
+    targetData.frontmatter.tags = ['tv'];
+    await plugin.retryCleanup();
+    assert.deepEqual(targetData.frontmatter, { tags: ['tv'] });
+});
+
+test('reset keeps oversized manual history intact during subsequent ordinary updates', async () => {
+    const original = Array.from({ length: 102 }, (_, index) => new Date(Date.UTC(2025, 0, index + 1)).toISOString().slice(0, 10));
+    const { plugin, fm, data, edit } = await viewing({}, { watchHistory: [...original] });
+    const tab = plugin.settingTab;
+    tab.containerEl = new Element();
+    tab.display();
+    await tab.containerEl.querySelectorAll('.setting').find(row => row.name === 'Reconcile watch dates').querySelector('input').change(false);
+    data.frontmatter.date = '2026-10-10';
+    await edit();
+    assert.deepEqual([...fm.watchHistory], [...original, '2026-10-07', '2026-10-10']);
+});
+
+test('source modification during a read defers destructive reconciliation', async () => {
+    const { source, app, fm, data, edit, plugin } = await viewing();
+    source.stat.mtime = 100;
+    data.links = [];
+    app.vault.read = async () => {
+        source.stat.mtime++;
+        return '';
+    };
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    assert.equal(plugin.pendingCleanup.size, 1);
+    app.vault.read = async () => '';
+    await plugin.retryCleanup();
+    assert.deepEqual(fm, {});
+});
+
+test('removing the entire target YAML block retires proof before identical manual restoration', async () => {
+    const { target, caches, plugin, data, edit, fm } = await viewing();
+    caches.set(target.path, {});
+    await plugin.handleFileModify(target, 'No properties remain.');
+    caches.set(target.path, { frontmatter: fm });
+    await edit(target);
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    assert.deepEqual([...fm.watchHistory], ['2026-10-07']);
+});
+
+test('target deletion retires proof even if the same path and creation time return', async () => {
+    const { target, files, plugin, data, edit, fm } = await viewing();
+    files.delete(target.path);
+    await plugin.handleFileDelete(target);
+    files.set(target.path, new TFile(target.path));
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('escaped links in current YAML can contradict a partial index', async () => {
+    const { app, data, fm, edit } = await viewing();
+    data.links = [];
+    app.vault.read = async () => '---\ndate: 2026-10-07\nrelated: "\\u005b\\u005bnote]]"\n---';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('final unlink preserves oversized history protection without retaining deletion authority', async () => {
+    const original = Array.from({ length: 102 }, (_, index) => new Date(Date.UTC(2025, 0, index + 1)).toISOString().slice(0, 10));
+    const { plugin, fm, data, edit, target } = await viewing({}, { watchHistory: [...original] });
+    data.links = [];
+    await edit();
+    assert.deepEqual([...fm.watchHistory], original);
+    plugin.settings.options.reconcileWatchDates = false;
+    data.links = [{ link: target.path, original: '[[note]]' }];
+    await edit();
+    assert.deepEqual([...fm.watchHistory], [...original, '2026-10-07']);
+});
+
+test('an indexed event from the prior write cannot freeze the next queued refresh', async () => {
+    const { source, target, app, plugin, fm, data, edit } = await viewing();
+    const entered = deferred();
+    const release = deferred();
+    const read = app.vault.read;
+    app.vault.read = async file => {
+        entered.resolve();
+        await release.promise;
+        return read(file);
+    };
+    data.frontmatter.date = '2026-10-02';
+    const update = plugin.processor.processFile(source, plugin.settings.rules, plugin.settings.options);
+    await entered.promise;
+    const priorEvent = plugin.handleFileModify(target);
+    release.resolve();
+    await Promise.all([priorEvent, update]);
+    assert.equal(fm.lastWatched, '2026-10-02');
+    data.links = [];
+    await edit();
+    assert.deepEqual(fm, {});
+});
+
+test('a decoded property with an empty link index still protects its date', async () => {
+    const { app, data, fm, edit } = await viewing();
+    data.links = [];
+    data.frontmatter.related = '[[note]]';
+    data.frontmatterLinks = [];
+    app.vault.read = async () => '---\ndate: 2026-10-07\nrelated: "\\u005b\\u005bnote]]"\n---';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('an old event after a completed correction pauses ambiguous ownership', async () => {
+    const { app, target, plugin, fm, data, edit } = await viewing();
+    const previous = JSON.stringify(fm);
+    data.frontmatter.date = '2026-10-03';
+    await edit();
+    const read = app.vault.read;
+    app.vault.read = async file => file === target ? '---\n' + JSON.stringify(fm) + '\n---' : read(file);
+    await plugin.handleFileModify(target, '---\n' + previous + '\n---');
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-03');
+});
+
+test('a moved target retains history protection without transferring deletion authority', async () => {
+    const original = Array.from({ length: 102 }, (_, index) => new Date(Date.UTC(2025, 0, index + 1)).toISOString().slice(0, 10));
+    const { plugin, fm, files, caches, data, edit, target } = await viewing({}, { watchHistory: [...original] });
+    const old = target.path;
+    files.delete(old);
+    target.path = 'Targets/renamed.md';
+    files.set(target.path, target);
+    caches.set(target.path, caches.get(old));
+    caches.delete(old);
+    await plugin.handleFileRename(target, old);
+    data.links = [{ link: target.path, original: '[[note]]' }];
+    plugin.settings.options.reconcileWatchDates = false;
+    data.frontmatter.date = '2026-10-10';
+    await edit();
+    assert.deepEqual([...fm.watchHistory], [...original, '2026-10-07', '2026-10-10']);
+});
+
+test('YAML change events and unrelated unresolved notes allow last-link removal', async () => {
+    const { data, edit, plugin, target, app, fm } = await viewing();
+    await plugin.handleFileModify(target, '---\nlastWatched: 2026-10-07\nwatchHistory:\n  - 2026-10-07\n---\n');
+    data.embeds = [{ original: '![[image.png]]' }];
+    data.links = [{ link: 'Shopping', original: '[[Shopping]]' }];
+    app.vault.read = async () => '---\ndate: 2026-10-07\n---\n- [ ] [[Shopping]]\n![[image.png]]';
+    await edit();
+    assert.deepEqual(fm, {});
+});
+
+test('backdating waits for both positive and negative link indexes to match the source', async () => {
+    for (const stalePositive of [true, false]) {
+        const { app, plugin, fm, data, edit } = await viewing();
+        data.frontmatter.date = '2026-10-03';
+        const links = data.links;
+        if (!stalePositive) data.links = [];
+        app.vault.read = async () => '---\ndate: 2026-10-03\n---\n' + (stalePositive ? '' : '[[note]]');
+        await edit();
+        assert.equal(fm.lastWatched, '2026-10-07');
+        data.links = stalePositive ? [] : links;
+        await edit();
+        await plugin.retryCleanup();
+        assert.equal(fm.lastWatched, stalePositive ? undefined : '2026-10-03');
+    }
+});
+
+test('failed conflict persistence quarantines the target even after identical restoration', async () => {
+    const { app, plugin, target, fm, data, edit } = await viewing();
+    const save = app.saveLocalStorage;
+    app.saveLocalStorage = () => { throw Error('storage unavailable'); };
+    fm.lastWatched = '2026-10-01';
+    await assert.rejects(plugin.handleFileModify(target), /storage unavailable/);
+    app.saveLocalStorage = save;
+    fm.lastWatched = '2026-10-07';
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('an acknowledged previous plugin value is not reusable as a delayed event', async () => {
+    const { app, plugin, target, fm, data, edit } = await viewing();
+    const previous = '---\n' + JSON.stringify(fm) + '\n---';
+    await plugin.handleFileModify(target, previous);
+    data.frontmatter.date = '2026-10-03';
+    await edit();
+    const read = app.vault.read;
+    app.vault.read = async file => file === target ? '---\n' + JSON.stringify(fm) + '\n---' : read(file);
+    await plugin.handleFileModify(target, previous);
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-03');
+});
+
+test('failed target retirement cannot transfer authority to an identical replacement', async () => {
+    for (const rename of [false, true]) {
+        const { target, files, plugin, app, data, edit, fm } = await viewing();
+        const path = target.path;
+        files.delete(path);
+        const save = app.saveLocalStorage;
+        app.saveLocalStorage = () => { throw Error('storage unavailable'); };
+        if (rename) {
+            target.path = 'Targets/moved.md';
+            files.set(target.path, target);
+            await plugin.handleFileRename(target, path);
+        } else await plugin.handleFileDelete(target);
+        app.saveLocalStorage = save;
+        files.set(path, new TFile(path));
+        data.links = [];
+        await edit();
+        assert.equal(fm.lastWatched, '2026-10-07');
+    }
+});
+
+test('a failed ownership reset restores the toggle and reports the failure', async () => {
+    const { app, plugin } = await viewing();
+    const tab = plugin.settingTab;
+    tab.containerEl = new Element();
+    tab.display();
+    const toggle = tab.containerEl.querySelectorAll('.setting').find(row => row.name === 'Reconcile watch dates').querySelector('input');
+    app.saveLocalStorage = () => { throw Error('storage unavailable'); };
+    await toggle.change(false);
+    assert.equal(plugin.settings.options.reconcileWatchDates, true);
+    assert.equal(toggle.value, true);
+    assert.match(tab.containerEl.querySelector('.watch-status').textContent, /still enabled/);
+});
+
+test('stale ordinary links cannot validate an embed or code sample', async () => {
+    for (const body of ['    <!--\n\n` --> [[note]]`', '```js`example\n\n```\n[[note]]\n```', '``a```b`[[note]]``', '$[[note]]$', '<pre>[[note]]</pre>', '![[note]]', '`[[note]]`', '`[[note]] [[note]]`', '%% [[note]] %%', '  \t[[note]]', '````\nexample\n```\n[[note]]\n````']) {
+        const { app, data, edit, fm } = await viewing();
+        data.frontmatter.date = '2026-10-03';
+        app.vault.read = async () => '---\ndate: 2026-10-03\n---\n' + body;
+        await edit();
+        assert.equal(fm.lastWatched, '2026-10-07');
+    }
+});
+
+test('recording another source on the same date creates no phantom write', async () => {
+    const { app, plugin, target, files, caches, fm, data, edit } = await viewing();
+    const previous = '---\n' + JSON.stringify(fm) + '\n---';
+    await plugin.handleFileModify(target, previous);
+    const other = new TFile('Sources/another.md');
+    files.set(other.path, other);
+    caches.set(other.path, structuredClone(data));
+    await edit(other);
+    data.frontmatter.date = '2026-10-03';
+    caches.get(other.path).frontmatter.date = '2026-10-03';
+    await edit();
+    const read = app.vault.read;
+    app.vault.read = async file => file === target ? '---\n' + JSON.stringify(fm) + '\n---' : read(file);
+    await plugin.handleFileModify(target, previous);
+    files.delete(other.path);
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-03');
+});
+
+test('nested daily note keeps its viewing date through retry and one remaining link', async () => {
+    const state = vault();
+    const { source, target, files, caches, app } = state;
+    const data = caches.get(source.path);
+    const fm = caches.get(target.path).frontmatter;
+    files.clear();
+    caches.clear();
+    source.path = 'Daily/2026/10/2026-10-07 - Example.md';
+    target.path = 'Media/TV/Example.md';
+    files.set(source.path, source);
+    files.set(target.path, target);
+    data.frontmatter.date = '2026-10-07';
+    data.links = Array(2).fill({ link: target.path, original: '[[Example]]' });
+    caches.set(source.path, data);
+    caches.set(target.path, { frontmatter: fm });
+    const storage = new Map();
+    app.loadLocalStorage = key => structuredClone(storage.get(key) ?? null);
+    app.saveLocalStorage = (key, value) => storage.set(key, structuredClone(value));
+    app.vault.read = async () => '---\ndate: 2026-10-07\n---\n' + '[[Example]]\n'.repeat(data.links.length);
+    const plugin = await loadedPlugin(state, { preserveHistory: true, reconcileWatchDates: true });
+    plugin.settings.rules = [{ ...rule, sourcePattern: 'Daily/*', targetFolder: 'Media/TV', updateField: 'lastWatched', valueType: 'date' }];
+    for (const count of [2, 2, 1, 0]) {
+        data.links.length = count;
+        await Promise.all([plugin.handleFileModify(source), plugin.handleFileModify(source)]);
+        await waitForTimers();
+        await plugin.retryCleanup();
+        if (count) {
+            assert.equal(fm.lastWatched, '2026-10-07');
+            assert.deepEqual([...fm.watchHistory], ['2026-10-07']);
+        } else assert.deepEqual(fm, {});
+    }
+});
+
+test('escaped embed punctuation cannot hide a surviving link', async () => {
+    const { data, app, fm, edit } = await viewing();
+    data.links = [];
+    data.embeds = [{ original: '![[note]]' }];
+    app.vault.read = async () => '\\![[note]]';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('ownership acknowledgments are consumed before the frontmatter promise resolves', async () => {
+    const { app, plugin, target, fm, data, edit } = await viewing();
+    const write = app.fileManager.processFrontMatter;
+    app.fileManager.processFrontMatter = async (file, callback) => {
+        await write(file, callback);
+        await plugin.handleFileModify(target, '---\n' + JSON.stringify(fm) + '\n---');
+    };
+    data.frontmatter.date = '2026-10-05';
+    await edit();
+    const previous = '---\n' + JSON.stringify(fm) + '\n---';
+    app.fileManager.processFrontMatter = write;
+    data.frontmatter.date = '2026-10-02';
+    await edit();
+    const read = app.vault.read;
+    app.vault.read = async file => file === target ? '---\n' + JSON.stringify(fm) + '\n---' : read(file);
+    await plugin.handleFileModify(target, previous);
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-02');
+});
+
+test('closed inline code before a viewing link does not block backdating', async () => {
+    const { data, app, edit, fm } = await viewing();
+    data.frontmatter.date = '2026-10-01';
+    app.vault.read = async () => '---\ndate: 2026-10-01\n---\nUse `npm test`.\n[[note]]';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-01');
+});
+
+test('partial caches cannot establish support using YAML comments or indented code', async () => {
+    for (const yaml of [true, false]) {
+        const { app, data, fm, edit, target } = await viewing();
+        data.frontmatter.date = '2026-10-03';
+        const text = yaml ? '---\ndate: 2026-10-03\n# related: "[[note]]"\n---\n' : '---\ndate: 2026-10-03\n---\n    [[note]]';
+        if (yaml) {
+            data.links = [];
+            data.frontmatter.related = '[[note]]';
+            data.frontmatterLinks = [{ key: 'related', link: target.path, original: '[[note]]' }];
+        } else data.links[0].position = { start: { offset: text.indexOf('[[note]]') } };
+        app.vault.read = async () => text;
+        await edit();
+        assert.equal(fm.lastWatched, '2026-10-07');
+    }
+});
+
+test('a stale new source and malformed external link cannot override a viewing date', async () => {
+    const { app, data, fm, edit, files, caches, plugin, source } = await viewing();
+    const other = new TFile('Sources/other.md');
+    files.set(other.path, other);
+    caches.set(other.path, { ...data, frontmatter: { date: '2026-10-09' } });
+    app.vault.read = async file => file === other ? '---\ndate: 2026-10-09\n---\n' : '[broken](https://example.org unfinished [[note]] )';
+    await plugin.processor.processFile(source, plugin.settings.rules, plugin.settings.options);
+    assert.equal(fm.lastWatched, '2026-10-07');
+    files.delete(other.path);
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('unmatched edits during initial ownership acquisition pause reconciliation', async () => {
+    const { app, data, fm, edit, plugin, target } = await viewing();
+    data.links = [];
+    await edit();
+    const write = app.fileManager.processFrontMatter;
+    app.fileManager.processFrontMatter = async (file, callback) => {
+        await write(file, callback);
+        await plugin.handleFileModify(target, 'No YAML');
+        await plugin.handleFileModify(target, '---\n' + JSON.stringify(fm) + '\n---');
+    };
+    data.links = [{ link: target.path, original: '[[note]]' }];
+    await edit();
+    app.fileManager.processFrontMatter = write;
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('an event matching the committed date during the next write does not pause updates', async () => {
+    const { app, target, plugin, data, edit, fm } = await viewing();
+    const previous = '---\n' + JSON.stringify(fm) + '\n---';
+    const write = app.fileManager.processFrontMatter;
+    app.fileManager.processFrontMatter = async (file, callback) => {
+        await write(file, callback);
+        await plugin.handleFileModify(target, previous);
+    };
+    data.frontmatter.date = '2026-10-02';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-02');
+    app.fileManager.processFrontMatter = write;
+    data.links = [];
+    await edit();
+    assert.deepEqual(fm, {});
+});
+
+test('empty watch template properties are populated and restored exactly', async () => {
+    for (const blank of [null, '']) {
+        const { data, fm, edit } = await viewing({}, { lastWatched: blank, watchHistory: blank });
+        assert.equal(fm.lastWatched, '2026-10-07');
+        assert.deepEqual([...fm.watchHistory], ['2026-10-07']);
+        data.links = [];
+        await edit();
+        assert.deepEqual(fm, { lastWatched: blank, watchHistory: blank });
+    }
+});
+
+test('an unreadable record cannot authorize later deletion after manual restoration', async () => {
+    const { app, target, plugin, fm, data, edit } = await viewing();
+    const read = app.loadLocalStorage;
+    app.loadLocalStorage = () => { throw Error('unavailable'); };
+    await plugin.handleFileModify(target, 'No properties');
+    app.loadLocalStorage = read;
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('conflicts observed during a rejected write survive manual restoration', async () => {
+    const { app, target, plugin, source, fm, data, edit } = await viewing();
+    data.frontmatter.date = '2026-10-03';
+    const write = app.fileManager.processFrontMatter;
+    app.fileManager.processFrontMatter = async (file, callback) => {
+        callback(structuredClone(fm));
+        await plugin.handleFileModify(target, 'No properties');
+        throw Error('rejected');
+    };
+    await assert.rejects(plugin.processor.processFile(source, plugin.settings.rules, plugin.settings.options), /rejected/);
+    app.fileManager.processFrontMatter = write;
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('escaped delimiters cannot validate a stale link inside inline code', async () => {
+    const { app, data, fm, edit } = await viewing();
+    const body = '---\ndate: 2026-10-03\n---\n\\` example `[[note]]`';
+    data.frontmatter.date = '2026-10-03';
+    data.links[0].position = { start: { offset: body.indexOf('[[note]]') } };
+    app.vault.read = async () => body;
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('retry pending cleanup retries a rejected backdate without another edit', async () => {
+    const { app, plugin, data, fm, edit } = await viewing();
+    const write = app.fileManager.processFrontMatter;
+    app.fileManager.processFrontMatter = async () => { throw Error('busy'); };
+    data.frontmatter.date = '2026-10-03';
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    app.fileManager.processFrontMatter = write;
+    await plugin.retryCleanup();
+    assert.equal(fm.lastWatched, '2026-10-03');
+    assert.equal(plugin.processor.deferredCount, 0);
+});
+
+test('missing baseline fields cannot turn manual dates into owned dates', async () => {
+    const { storage, fm, data, edit } = await viewing({}, { lastWatched: '2026-10-07', watchHistory: ['2026-10-07'] });
+    for (const record of storage.values()) {
+        delete record.latest;
+        delete record.history;
+    }
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    assert.deepEqual([...fm.watchHistory], ['2026-10-07']);
+});
+
+test('a rejected backdate does not strand subsequent targets', async () => {
+    const { app, plugin, target, files, caches, fm, data, edit } = await viewing();
+    const other = new TFile('Targets/other.md');
+    const second = {};
+    files.set(other.path, other);
+    caches.set(other.path, { frontmatter: second });
+    data.links.push({ link: other.path, original: '[[other]]' });
+    await edit();
+    const write = app.fileManager.processFrontMatter;
+    app.fileManager.processFrontMatter = async (file, update) => {
+        if (file === target) throw Error('busy');
+        await write(file, update);
+    };
+    data.frontmatter.date = '2026-10-03';
+    await edit();
+    assert.equal(second.lastWatched, '2026-10-03');
+    assert.equal(fm.lastWatched, '2026-10-07');
+    app.fileManager.processFrontMatter = write;
+    await plugin.retryCleanup();
+    assert.equal(fm.lastWatched, '2026-10-03');
+    assert.equal(plugin.processor.deferredCount, 0);
+});
+
+test('unreadable ownership keeps backdates pending without changing the target', async () => {
+    const { app, data, fm, edit, plugin } = await viewing();
+    app.loadLocalStorage = () => { throw Error('unavailable'); };
+    data.frontmatter.date = '2026-10-03';
+    await edit();
+    await plugin.retryCleanup();
+    assert.equal(plugin.processor.deferredCount, 1);
+    assert.equal(fm.lastWatched, '2026-10-07');
+});
+
+test('moving a deferred target drops its obsolete retry', async () => {
+    const { app, plugin, files, data, edit, target } = await viewing();
+    data.frontmatter.date = '2026-10-03';
+    app.vault.read = async () => '';
+    await edit();
+    assert.equal(plugin.processor.deferredCount, 1);
+    const old = target.path;
+    files.delete(old);
+    target.path = 'Archive/moved.md';
+    files.set(target.path, target);
+    await plugin.handleFileRename(target, old);
+    assert.equal(plugin.processor.deferredCount, 0);
+});
+
+test('an excluded property or list code cannot validate a stale body link', async () => {
+    for (const body of ['-     [[note]]', '1.\t[[note]]', '']) {
+        const { data, app, edit, fm } = await viewing();
+        data.frontmatter.date = '2026-10-03';
+        data.frontmatter.watchHistory = ['[[note]]'];
+        data.frontmatterLinks = [{ ...data.links[0], key: 'watchHistory.0' }];
+        app.vault.read = async () => '---\ndate: 2026-10-03\nwatchHistory: ["[[note]]"]\n---\n' + body;
+        data.links[0].position = { start: { offset: (await app.vault.read()).lastIndexOf('[[note]]') } };
+        await edit();
+        assert.equal(fm.lastWatched, '2026-10-07');
+    }
+});
+
+test('failed persistence cannot expose oversized histories to ordinary truncation', async () => {
+    const original = Array.from({ length: 102 }, (_, i) => new Date(Date.UTC(2025, 0, i + 1)).toISOString().slice(0, 10));
+    const { plugin, app, fm, data, edit, files, caches, target } = await viewing({}, { watchHistory: [...original] });
+    const save = app.saveLocalStorage;
+    app.saveLocalStorage = (key, value) => {
+        if (value) throw Error('full');
+        save(key, value);
+    };
+    data.frontmatter.date = '2026-10-08';
+    await edit();
+    const old = target.path;
+    files.delete(old);
+    target.path = 'Targets/moved.md';
+    files.set(target.path, target);
+    caches.set(target.path, caches.get(old));
+    caches.delete(old);
+    await plugin.handleFileRename(target, old);
+    data.links = [{ link: target.path, original: '[[moved]]' }];
+    plugin.settings.options.updateOnDelete = false;
+    data.frontmatter.date = '2026-10-10';
+    await edit();
+    assert.deepEqual([...fm.watchHistory], [...original, '2026-10-08', '2026-10-10']);
+});
+
+test('a suspended refresh cannot put a moved target back in the retry queue', async () => {
+    const { plugin, files, target, app, edit, data } = await viewing();
+    data.frontmatter.date = '2026-10-03';
+    app.vault.read = async () => {
+        const old = target.path;
+        files.delete(old);
+        target.path = 'Archive/moved.md';
+        files.set(target.path, target);
+        await plugin.handleFileRename(target, old);
+        return '';
+    };
+    await edit();
+    assert.equal(plugin.processor.deferredCount, 0);
+});
+
+test('the remaining shared contributor must still contain the link', async () => {
+    const { plugin, fm, data, edit, files, caches, app } = await viewing();
+    const other = new TFile('Sources/other.md');
+    files.set(other.path, other);
+    caches.set(other.path, structuredClone(data));
+    await edit(other);
+    app.vault.read = async () => '---\ndate: 2026-10-07\n---\n';
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2026-10-07');
+    assert.ok(plugin.pendingCleanup.size);
+    caches.get(other.path).links = [];
+    await plugin.retryCleanup();
+    assert.deepEqual(fm, {});
+});
+
+test('a new body-only tag is ineligible rather than permanently pending', async () => {
+    const { plugin, source, caches, target, fm, storage } = await viewing();
+    storage.clear();
+    delete fm.lastWatched;
+    delete fm.watchHistory;
+    caches.get(target.path).tags = [{ tag: '#tv' }];
+    plugin.settings.rules = [{ ...rule, targetFolder: undefined, targetTag: 'tv', updateField: 'lastWatched', valueType: 'date' }];
+    await plugin.processor.processFile(source, plugin.settings.rules, plugin.settings.options);
+    assert.equal(plugin.processor.deferredCount, 0);
+    assert.deepEqual(fm, {});
+});
+
+test('bulk retry verifies every deferred source even after target deduplication', async () => {
+    const { app, files, caches, plugin, data, storage, fm } = await viewing();
+    storage.clear();
+    delete fm.lastWatched;
+    delete fm.watchHistory;
+    const other = new TFile('Sources/another.md');
+    files.set(other.path, other);
+    const second = structuredClone(data);
+    second.frontmatter.date = '2026-10-08';
+    caches.set(other.path, second);
+    const undated = new TFile('Sources/undated.md');
+    files.set(undated.path, undated);
+    caches.set(undated.path, { ...structuredClone(data), frontmatter: {} });
+    const read = app.vault.read;
+    const text = await read(other);
+    app.vault.read = async () => '';
+    await plugin.processor.processAllFiles(plugin.settings.rules, plugin.settings.options);
+    assert.equal(plugin.processor.deferredCount, 1);
+    const links = second.links;
+    second.links = [];
+    app.vault.read = async file => file === other ? text : read(file);
+    await plugin.retryCleanup();
+    assert.equal(plugin.processor.deferredCount, 1);
+    assert.deepEqual(fm, {});
+    second.links = links;
+    await plugin.retryCleanup();
+    assert.equal(plugin.processor.deferredCount, 0);
+    assert.equal(fm.lastWatched, '2026-10-08');
+    assert.deepEqual([...fm.watchHistory], ['2026-10-07', '2026-10-08']);
+});
+
+test('unloading during a watch retry suppresses its completion notice', async () => {
+    const { plugin } = await viewing();
+    const blocked = deferred();
+    plugin.processor.retryWatchDates = () => blocked.promise;
+    const retry = plugin.retryCleanup();
+    const before = notices.length;
+    plugin.onunload();
+    blocked.resolve();
+    await retry;
+    assert.equal(notices.length, before);
 });

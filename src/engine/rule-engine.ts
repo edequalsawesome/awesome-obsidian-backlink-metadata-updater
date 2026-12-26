@@ -60,7 +60,7 @@ export class RuleEngine {
     /**
      * Check if target file matches the rule's target criteria
      */
-    private matchesTargetCriteria(rule: Rule, targetFile: TFile): boolean {
+    matchesTargetCriteria(rule: Rule, targetFile: TFile): boolean {
         // Check target tag if specified
         if (rule.targetTag) {
             const hasTag = this.fileHasTag(targetFile, rule.targetTag);
