@@ -119,6 +119,7 @@ export class BacklinkProcessor {
         watchErrors: unknown[],
         refreshed?: Set<TFile>
     ): Promise<void> {
+        const targetPath = targetFile.path;
         // Find applicable rules for this file combination
         const applicableRules = this.ruleEngine.findApplicableRules(sourceFile, targetFile, rules);
 
@@ -127,7 +128,7 @@ export class BacklinkProcessor {
         }
 
         const unmatched = rules.find(rule => tracksWatchDates(rule, rules, options) && rule.targetTag && !applicableRules.includes(rule)
-            && this.ruleEngine.matchesSourcePattern(rule, sourceFile));
+            && this.ruleEngine.allowsFolder(rule, targetFile) && this.ruleEngine.matchesSourcePattern(rule, sourceFile));
         if (unmatched?.targetTag && targetFile.extension === 'md') {
             const path = targetFile.path;
             if ((this.watchIndex.get(sourceFile.path)?.has(path) || await this.tagIndexPending(targetFile, unmatched.targetTag))
@@ -142,6 +143,7 @@ export class BacklinkProcessor {
         // Process each applicable rule
         const sourcePath = sourceFile.path;
         for (const rule of applicableRules) {
+            if (targetFile.path !== targetPath || !rules.includes(rule) || !this.ruleEngine.allowsFolder(rule, targetFile)) continue;
             if (this.stopped) return;
             if (sourceFile.path !== sourcePath || this.app.vault.getAbstractFileByPath(sourcePath) !== sourceFile) return;
             if (options.enableLogging) {
@@ -167,7 +169,7 @@ export class BacklinkProcessor {
                 this.deferredWatch.delete(targetFile);
                 continue;
             }
-            await this.applyRule(sourceFile, targetFile, rule, options, rules.map(rule => rule.updateField));
+            await this.applyRule(sourceFile, targetFile, rule, options, rules);
         }
     }
 
@@ -179,9 +181,10 @@ export class BacklinkProcessor {
         targetFile: TFile,
         rule: Rule,
         options: PluginOptions,
-        generatedFields: string[]
+        rules: Rule[]
     ): Promise<void> {
         try {
+            const generatedFields = rules.map(item => item.updateField);
             // Create processing context
             const context: ProcessingContext = {
                 sourceFile: sourceFile.path,
@@ -203,7 +206,7 @@ export class BacklinkProcessor {
             }
 
             // Apply the update to the target file
-            await this.updateTargetFileMetadata(targetFile, rule.updateField, updateValue, context, options);
+            await this.updateTargetFileMetadata(targetFile, rule.updateField, updateValue, context, options, rules);
 
         } catch (error) {
             console.error(`Error applying rule ${rule.id}:`, error);
@@ -243,21 +246,25 @@ export class BacklinkProcessor {
         }
     }
 
-    /**
-     * Update the target file's metadata
-     */
+    private canWrite(file: TFile, path: string, rule: Rule, rules: Rule[]): boolean {
+        return !this.stopped && file.path === path && this.app.vault.getAbstractFileByPath(path) === file
+            && rules.includes(rule) && rule.enabled && this.ruleEngine.allowsFolder(rule, file);
+    }
+
     private async updateTargetFileMetadata(
         targetFile: TFile,
         field: string,
         value: any,
         context: ProcessingContext,
-        options: PluginOptions
+        options: PluginOptions,
+        rules: Rule[]
     ): Promise<void> {
         if (this.stopped) return;
         if (['__proto__', 'constructor', 'prototype'].includes(field)) {
             throw new Error('Reserved metadata field name');
         }
         await this.app.fileManager.processFrontMatter(targetFile, (frontMatter: any) => {
+            if (!this.canWrite(targetFile, context.targetFile, context.rule, rules)) return;
             const currentValue = Object.prototype.hasOwnProperty.call(frontMatter, field) ? frontMatter[field] : undefined;
             const newValue = this.mergeValues(currentValue, value, context.rule.valueType, options);
 
@@ -553,7 +560,8 @@ export class BacklinkProcessor {
         for (const linkPath of removedLinks) {
             if (this.stopped || !options.updateOnDelete) return false;
             const targetFile = this.app.vault.getAbstractFileByPath(linkPath);
-            const tracked = options.reconcileWatchDates && this.watchIndex.get(sourcePath)?.has(linkPath);
+            const tracked = options.reconcileWatchDates && this.watchIndex.get(sourcePath)?.has(linkPath)
+                && rules.some(rule => tracksWatchDates(rule, rules, options) && this.ruleEngine.allowsFolder(rule, { path: linkPath }));
             if (!(targetFile instanceof TFile) || targetFile.extension !== 'md') {
                 if (tracked) return false;
                 continue;
@@ -563,8 +571,9 @@ export class BacklinkProcessor {
             const applicableRules = this.ruleEngine.findApplicableRules({ ...sourceFile, path: sourcePath } as TFile, targetFile, rules);
 
             if (tracked
-                && rules.some(rule => tracksWatchDates(rule, rules, options) && rule.targetTag && !applicableRules.includes(rule))) return false;
+                && rules.some(rule => tracksWatchDates(rule, rules, options) && rule.targetTag && this.ruleEngine.allowsFolder(rule, targetFile) && !applicableRules.includes(rule))) return false;
             for (const rule of applicableRules) {
+                if (!this.canWrite(targetFile, linkPath, rule, rules)) continue;
                 if (this.stopped || !options.updateOnDelete) return false;
                 if (typeof this.app.loadLocalStorage === 'function' && typeof this.app.saveLocalStorage === 'function' && tracksWatchDates(rule, rules, options)) {
                     if (!await this.refreshWatchDates(targetFile, rule, rules, options, sourcePath)) return false;
@@ -574,7 +583,7 @@ export class BacklinkProcessor {
                 if (current instanceof TFile && current.extension === 'md'
                     && this.extractOutgoingLinks(current, rules).includes(linkPath)) continue;
                 if (watchOnly) continue;
-                await this.removeFromMetadata(targetFile, rule.updateField, sourcePath, rule.valueType);
+                await this.removeFromMetadata(targetFile, linkPath, sourcePath, rule, rules);
             }
         }
         return true;
@@ -668,6 +677,7 @@ export class BacklinkProcessor {
 
     private async refreshWatchDatesNow(target: TFile, rule: Rule, rules: Rule[], options: PluginOptions, removed?: string): Promise<boolean> {
         const targetPath = target.path;
+        if (!this.ruleEngine.allowsFolder(rule, target)) return true;
         const prior = watchRecord(this.app, target);
         if (prior === undefined) {
             if (!this.stopped) new Notice('Watch dates paused for ' + target.path + '. Check local ownership and Obsidian version.');
@@ -803,11 +813,14 @@ export class BacklinkProcessor {
      */
     private async removeFromMetadata(
         targetFile: TFile,
-        field: string,
+        path: string,
         sourceFilePath: string,
-        valueType: ValueType
+        rule: Rule,
+        rules: Rule[]
     ): Promise<void> {
+        const { updateField: field, valueType } = rule;
         await this.app.fileManager.processFrontMatter(targetFile, (frontMatter: any) => {
+            if (!this.canWrite(targetFile, path, rule, rules)) return;
             const currentValue = frontMatter[field];
             if (currentValue === undefined) return;
 

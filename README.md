@@ -15,6 +15,7 @@ An Obsidian plugin that automatically updates note metadata based on backlinks. 
 Configure rules to control how metadata gets updated:
 - **Source Patterns**: Define which files trigger updates (e.g., `Daily Notes/*`)
 - **Target Criteria**: Specify which notes get updated (by tag or folder)
+- **Limit target folders** optionally narrows a rule to exact vault-relative folders and their descendants. For example, keep one watch rule targeting `Media/*` and enter `Media/Movies | Media/TV` to exclude journals. Paths are case-sensitive. Empty segments, wildcards and relative steps block matching. Clear the field to remove the filter. Narrowing leaves excluded notes untouched and preserves ownership on included notes. Update the plugin on each processing device first. Older versions ignore this filter.
 - **Update Fields**: Choose which metadata fields to update
 - **Value Types**: Control what gets stored (date, title, links, etc.)
 
