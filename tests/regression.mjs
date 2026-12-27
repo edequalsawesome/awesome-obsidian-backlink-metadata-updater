@@ -1957,3 +1957,90 @@ test('unloading during a watch retry suppresses its completion notice', async ()
     await retry;
     assert.equal(notices.length, before);
 });
+
+test('one watch rule can target two folder trees without matching journals or siblings', () => {
+    const { engine, source } = vault();
+    const limited = { ...rule, targetFolder: 'Media/*', onlyFolders: 'Media/Movies | Media/TV/' };
+    for (const [folder, count] of [['Movies', 1], ['TV/Drama', 1], ['MoviesExtra', 0], ['Journal', 0], ['Cast & Crew', 0]]) {
+        const file = new TFile('Media/' + folder + '/note.md');
+        assert.equal(engine.findApplicableRules(source, file, [limited]).length, count);
+        assert.equal(engine.matchesTargetCriteria({ ...limited, onlyFolders: undefined }, file), true);
+    }
+    for (const onlyFolders of ['Media/Movies|', 'Media/*', '../Media', '/Media', 'Media//TV', null]) {
+        assert.equal(engine.validateRule({ ...limited, onlyFolders }).isValid, false);
+    }
+});
+
+test('narrowing keeps owned corrections and undo, and drops excluded deferred targets', async () => {
+    const { plugin, data, fm, edit, target, source, app } = await viewing({}, { lastWatched: '2025-01-01', watchHistory: ['2025-01-01'] });
+    const watch = plugin.settings.rules[0];
+    watch.onlyFolders = 'Targets | Elsewhere';
+    data.frontmatter.date = '2026-10-06';
+    await edit();
+    await edit();
+    assert.deepEqual([...fm.watchHistory], ['2025-01-01', '2026-10-06']);
+    data.links = [];
+    await edit();
+    assert.equal(fm.lastWatched, '2025-01-01');
+    assert.deepEqual([...fm.watchHistory], ['2025-01-01']);
+    app.fileManager.processFrontMatter = async () => assert.fail('excluded target touched');
+    plugin.processor.deferWatch(target, source);
+    watch.onlyFolders = 'Elsewhere';
+    await plugin.retryCleanup();
+    assert.equal(plugin.processor.deferredCount, 0);
+    target.path = 'Journal/moved.md';
+    assert.equal(plugin.ruleEngine.matchesTargetCriteria(watch, target), false);
+});
+
+test('excluded linked notes are untouched on edit, removal and uncached cleanup', async () => {
+    const { plugin, app, target, caches, data, source, edit, fm } = await viewing();
+    const before = structuredClone(fm);
+    plugin.settings.rules[0] = { ...plugin.settings.rules[0], onlyFolders: 'Other' };
+    plugin.settings.rules[0].enabled = false;
+    const observe = plugin.processor.observeWatchTarget.bind(plugin.processor);
+    plugin.processor.observeWatchTarget = async file => {
+        assert.notEqual(file, target);
+        await observe(file);
+    };
+    await edit(target);
+    plugin.settings.rules[0].enabled = true;
+    app.fileManager.processFrontMatter = async () => assert.fail('excluded write');
+    data.frontmatter.date = '2026-10-06';
+    await edit();
+    data.links = [];
+    await edit();
+    caches.delete(target.path);
+    assert.equal(await plugin.processor.cleanupRemovedLinks(source, [target.path], plugin.settings.rules, plugin.settings.options), true);
+    assert.deepEqual(structuredClone(fm), before);
+});
+
+test('superseded rules cannot fall through to ordinary metadata writes', async () => {
+    const { app, source, processor } = vault();
+    const rules = [rule, { ...rule, priority: 2, id: 'watch', updateField: 'lastWatched', valueType: 'date' }];
+    const fm = {};
+    app.fileManager.processFrontMatter = async (_, callback) => {
+        rules[1] = { ...rules[1], onlyFolders: 'Other' };
+        callback(fm);
+    };
+    await processor.processFile(source, rules, options);
+    assert.ok(fm.references);
+    assert.equal(fm.lastWatched, undefined);
+});
+
+test('ordinary additions and removals recheck the target during the write', async () => {
+    for (const remove of [true, false]) {
+        const { app, source, processor, target } = vault();
+        const rules = [{ ...rule, onlyFolders: 'Targets' }];
+        if (remove) app.metadataCache.getFileCache(source).links = [];
+        const fm = remove ? { references: ['[[' + source.path + ']]'] } : {};
+        const before = structuredClone(fm);
+        app.fileManager.processFrontMatter = async (_, callback) => {
+            target.path = 'Journal/moved.md';
+            callback(fm);
+        };
+        if (remove) await processor.cleanupRemovedLinks(source, [target.path], rules, { ...options, updateOnDelete: true });
+        else await processor.processFile(source, rules, options);
+        assert.equal(target.path, "Journal/moved.md");
+        assert.deepEqual(fm, before);
+    }
+});

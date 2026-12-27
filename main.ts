@@ -56,9 +56,9 @@ export default class BacklinkMetadataPlugin extends Plugin {
 
     private seedSourceCache(): void {
         const { rules, options } = this.settings;
-        const watch = rules.some(rule => rule.enabled && tracksWatchDates(rule, rules, options));
+        const watch = rules.find(rule => rule.updateField === 'lastWatched' && tracksWatchDates(rule, rules, options));
         for (const file of this.app.vault.getMarkdownFiles()) {
-            if (watch) this.processor.seedWatchTarget(file);
+            if (watch && this.ruleEngine.allowsFolder(watch, file)) this.processor.seedWatchTarget(file);
             if (!this.fileContentCache.has(file.path) && this.shouldProcessFile(file)) this.cacheSource(file);
         }
     }
@@ -150,7 +150,11 @@ export default class BacklinkMetadataPlugin extends Plugin {
 
     private async handleFileModify(file: TFile, data?: string) {
         if (this.stopped) return;
-        if (this.settings.options.reconcileWatchDates) await this.processor.observeWatchTarget(file, data);
+        if (this.settings.options.reconcileWatchDates) {
+            // Keep monitoring owned dates during pauses, but respect folder exclusions.
+            const watch = this.settings.rules.find(rule => rule.updateField === 'lastWatched');
+            if (!watch || this.ruleEngine.allowsFolder(watch, file)) await this.processor.observeWatchTarget(file, data);
+        }
         if (!this.shouldProcessFile(file)) { await this.retryCleanup(file.path); return; }
         const path = file.path;
         const previous = this.fileContentCache.get(path);
@@ -774,6 +778,17 @@ class BacklinkMetadataSettingTab extends PluginSettingTab {
                 return textComponent;
             });
 
+        new Setting(editorContainer)
+            .setName('Limit target folders')
+            .setDesc('Optional. Use exact vault paths separated by |, such as Media/Movies | Media/TV. Includes subfolders. Leave blank for all matching notes.')
+            .addText(text => {
+                text.inputEl.setAttribute('aria-label', 'Limit target folders');
+                text.inputEl.setAttribute('aria-description', 'Enter exact vault folder paths separated by a vertical bar. Leave blank for all matching notes.');
+                return text.setValue(rule.onlyFolders ?? '').onChange(value => {
+                    rule.onlyFolders = value.trim() || undefined;
+                });
+            });
+
         // Update Field
         new Setting(editorContainer)
             .setName('Update Field')
@@ -846,7 +861,8 @@ class BacklinkMetadataSettingTab extends PluginSettingTab {
             if (this.savingRules.has(rule.id)) return;
             const validation = this.validateRuleInputs(rule);
             if (!validation.isValid) {
-                new Notice(`Validation error: ${validation.errors.join(', ')}`);
+                liveRegion.textContent = validation.errors.join(', ');
+                new Notice('Validation error: ' + liveRegion.textContent);
                 return;
             }
 

@@ -57,10 +57,22 @@ export class RuleEngine {
         return false;
     }
 
+    private folderLimits(rule: Rule): string[] | null {
+        if (typeof rule.onlyFolders !== 'string') return null;
+        const folders = rule.onlyFolders.split('|').map(path => path.trim().replace(/\/$/, ''));
+        return folders.every(path => path.split('/').every(part => part && part !== '.' && part !== '..' && !/[*?\\]/.test(part)))
+            ? folders : null;
+    }
+
+    allowsFolder(rule: Rule, file: Pick<TFile, "path">): boolean {
+        return rule.onlyFolders === undefined || !!this.folderLimits(rule)?.some(path => file.path.startsWith(path + '/'));
+    }
+
     /**
      * Check if target file matches the rule's target criteria
      */
     matchesTargetCriteria(rule: Rule, targetFile: TFile): boolean {
+        if (!this.allowsFolder(rule, targetFile)) return false;
         // Check target tag if specified
         if (rule.targetTag) {
             const hasTag = this.fileHasTag(targetFile, rule.targetTag);
@@ -163,6 +175,10 @@ export class RuleEngine {
 
         if (!rule.updateField) {
             errors.push('Update field is required');
+        }
+
+        if (rule.onlyFolders !== undefined && !this.folderLimits(rule)) {
+            errors.push('Limit target folders requires exact vault folder paths separated by | without wildcards or empty entries.');
         }
 
         // Check that either targetTag or targetFolder is specified

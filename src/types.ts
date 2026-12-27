@@ -9,6 +9,7 @@ export interface Rule {
     sourcePattern: string;
     targetTag?: string;
     targetFolder?: string;
+    onlyFolders?: string;
     updateField: string;
     valueType: ValueType;
     priority: number;
